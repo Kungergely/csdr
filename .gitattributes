@@ -1,0 +1,7 @@
+# Git for Windows converts line endings to CRLF by default, and these files do not work that way.
+Makefile       text eol=lf
+*.sh           text eol=lf
+csdr-fm        text eol=lf
+parsevect      text eol=lf
+make_test200   text eol=lf
+recomp         text eol=lf

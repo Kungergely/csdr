@@ -39,7 +39,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 #include <stdarg.h>
@@ -52,6 +54,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <errno.h>
 #include "fastddc.h"
 #include <assert.h>
+#include "win32_compat.h"
 
 char usage[]=
 "csdr - a simple commandline tool for Software Defined Radio receiver DSP.\n\n"
@@ -195,8 +198,19 @@ int bigbufs = 0;
 //change on on 2015-08-29: we don't yield at all. fread() will do it if it blocks
 #define YIELD_EVERY_N_TIMES 3
 //#define TRY_YIELD if(++yield_counter%YIELD_EVERY_N_TIMES==0) sched_yield()
+#ifdef _WIN32
+#define TRY_YIELD win32_flush_stdout() //there is no SIGPIPE on Windows, so this is also where we notice that stdout is closed
+#else
 #define TRY_YIELD fflush(stdout);sched_yield()
+#endif
 //unsigned yield_counter=0;
+
+//Gnuplot terminal to be used by Octave
+#ifdef _WIN32
+#define OCTAVE_GNUTERM "windows"
+#else
+#define OCTAVE_GNUTERM "X11 noraise"
+#endif
 
 char **argv_global;
 int argc_global;
@@ -233,11 +247,37 @@ int clone_(int bufsize_param)
         clone_buffer = (unsigned char*)malloc(bufsize_param*sizeof(unsigned char));
         for(;;)
         {
-            fread(clone_buffer, sizeof(unsigned char), bufsize_param, stdin);
-            fwrite(clone_buffer, sizeof(unsigned char), bufsize_param, stdout);
+            int bytes_read = fread(clone_buffer, sizeof(unsigned char), bufsize_param, stdin);
+            fwrite(clone_buffer, sizeof(unsigned char), bytes_read, stdout);
             TRY_YIELD;
+            if(bytes_read<bufsize_param) exit(0); //end of input (we never return, callers rely on that)
         }
 }
+
+//Descriptors which we never want to block on: control input, and side outputs (see also "csdr tee").
+#ifdef _WIN32
+#define OPEN_NONBLOCK(path, flags) win32_open_nonblock(path, flags)
+#define READ_NONBLOCK(fd, buf, size) win32_read_nonblock(fd, buf, size)
+#define WRITE_NONBLOCK(fd, buf, size) win32_write_nonblock(fd, buf, size)
+#define SET_NONBLOCK(fd) //win32_*_nonblock() take care of it
+#define SET_PIPE_SIZE(fd, size) //not possible on Windows
+#define usleep(usec) win32_usleep(usec)
+#define bzero(ptr, size) memset(ptr, 0, size)
+#define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
+#else
+#define READ_NONBLOCK(fd, buf, size) read(fd, buf, size)
+#define WRITE_NONBLOCK(fd, buf, size) write(fd, buf, size)
+#define SET_NONBLOCK(fd) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+#define SET_PIPE_SIZE(fd, size) fcntl(fd, F_SETPIPE_SZ, size)
+
+int open_nonblock(const char* path, int flags)
+{
+    int fd = open(path, flags); //opening a FIFO waits for the other end, so we do not pass O_NONBLOCK here
+    if(fd!=-1) SET_NONBLOCK(fd);
+    return fd;
+}
+#define OPEN_NONBLOCK(path, flags) open_nonblock(path, flags)
+#endif
 
 #define FREAD_U8    fread (input_buffer,    sizeof(unsigned char), the_bufsize, stdin)
 #define FWRITE_U8   fwrite (output_buffer,  sizeof(unsigned char), the_bufsize, stdout)
@@ -256,9 +296,8 @@ int init_fifo(int argc, char *argv[])
         if(!strcmp(argv[2],"--fifo"))
         {
             errhead(); fprintf(stderr,"fifo control mode on\n");
-            int fd = open(argv[3], O_RDONLY);
-            int flags = fcntl(fd, F_GETFL, 0);
-            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            int fd = OPEN_NONBLOCK(argv[3], O_RDONLY);
+            if(fd==-1) { errhead(); fprintf(stderr,"error while opening --fifo\n"); exit(-1); }
             return fd;
         }
         else if(!strcmp(argv[2],"--fd"))  
@@ -274,8 +313,7 @@ int init_fifo(int argc, char *argv[])
             if(sscanf(argv[3], "%d",&fd)<=0) return 0;
             errhead();
             fprintf(stderr,"fd control mode on, fd=%d\n", fd);
-            int flags = fcntl(fd, F_GETFL, 0);
-            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            SET_NONBLOCK(fd);
             return fd;
         }
     }
@@ -291,7 +329,7 @@ int read_fifo_ctl(int fd, char* format, ...)
     if(!fd) return 0;
     static char buffer[RFCTL_BUFSIZE];
     static int buffer_index=0;
-    int bytes_read=read(fd,buffer+buffer_index,(RFCTL_BUFSIZE-buffer_index)*sizeof(char));
+    int bytes_read=READ_NONBLOCK(fd,buffer+buffer_index,(RFCTL_BUFSIZE-buffer_index)*sizeof(char));
     if(bytes_read<=0) return 0;
 
     int prev_newline_at=0;
@@ -361,15 +399,15 @@ int initialize_buffers()
     if(!(the_bufsize=getbufsize())) return 0;
     the_bufsize=unitround(the_bufsize);
     if(env_csdr_print_bufsizes) { errhead(); fprintf(stderr,"buffer size set to %d\n", the_bufsize); }
-    input_buffer =  (float*)        malloc(the_bufsize*sizeof(float) * 2); //need the 2× because we might also put complex floats into it
+    input_buffer =  (float*)        calloc(the_bufsize*2, sizeof(float)); //need the 2× because we might also put complex floats into it
     output_buffer = (float*)        malloc(the_bufsize*sizeof(float) * 2);
     buffer_u8 =     (unsigned char*)malloc(the_bufsize*sizeof(unsigned char));
-    buffer_i16 =    (short*)        malloc(the_bufsize*sizeof(short));
+    buffer_i16 =    (short*)        malloc(the_bufsize*sizeof(short) * 2); //need the 2× because decode_ima_adpcm_u8_s16 outputs two samples per byte
     temp_f =        (float*)        malloc(the_bufsize*sizeof(float) * 4);
     if(the_bufsize<=4096) //this is hacky, should be done correctly
     {
-        fcntl(STDIN_FILENO, F_SETPIPE_SZ,  4096);
-        fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 4096);
+        SET_PIPE_SIZE(STDIN_FILENO, 4096);
+        SET_PIPE_SIZE(STDOUT_FILENO, 4096);
     }
     return the_bufsize;
 }
@@ -378,7 +416,7 @@ int sendbufsize(int size)
 {
     if(size<=4096)
     {
-        fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 4096);
+        SET_PIPE_SIZE(STDOUT_FILENO, 4096);
     }
     //The first word is a preamble, "csdr".
     //If the next csdr process detects it, sets the buffer size according to the second word
@@ -416,16 +454,47 @@ int parse_env()
     }
 }
 
+#ifdef _WIN32
+//There is no grep, awk and xdg-open to rely on, so this does "csdr ?<what>" and "csdr ??<what>".
+int search_usage(const char* what)
+{
+    int open_docs = what[0]=='?';
+    if(open_docs) what++;
+    char line[1000];
+    int length=0;
+    for(const char* p=usage; *p; p++)
+    {
+        if(*p!='\n') { if(length<sizeof(line)-1) line[length++]=*p; continue; }
+        line[length]=0;
+        length=0;
+        int found=0;
+        for(const char* q=line; *q && !found; q++) found = !_strnicmp(q, what, strlen(what));
+        if(!found) continue;
+        if(!open_docs) { printf("%s\n", line); continue; }
+        char function_name[100];
+        if(strncmp(line, "    ", 4) || sscanf(line, " %99[A-Za-z0-9_]", function_name)!=1) continue;
+        char command[300];
+        snprintf(command, sizeof(command), "start \"\" \"https://github.com/simonyiszk/csdr/blob/master/README.md#%s\"", function_name);
+        errhead(); fprintf(stderr, "%s\n", command);
+        return system(command);
+    }
+    return 0;
+}
+#endif
+
 int main(int argc, char *argv[])
 {
+#ifdef _WIN32
+    win32_init();
+#endif
     parse_env();
     argv_global=argv;
     argc_global=argc;
     if(argc<=1) return badsyntax(0);
     if(!strcmp(argv[1],"--help")) return badsyntax(0);
 
-    fcntl(STDIN_FILENO, F_SETPIPE_SZ, 65536*32);
-    fcntl(STDOUT_FILENO, F_SETPIPE_SZ, 65536*32);
+    SET_PIPE_SIZE(STDIN_FILENO, 65536*32);
+    SET_PIPE_SIZE(STDOUT_FILENO, 65536*32);
     //fprintf(stderr, "csdr: F_SETPIPE_SZ\n");
 
     if(!strcmp(argv[1],"setbuf"))
@@ -442,7 +511,6 @@ int main(int argc, char *argv[])
         if(!sendbufsize(initialize_buffers())) return -2;
         clone_(the_bufsize);
     }
-#define SET_NONBLOCK(fd) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
 
     if(!strcmp(argv[1],"fifo"))
     {
@@ -455,6 +523,11 @@ int main(int argc, char *argv[])
         if(argc<=3) return badsyntax("need required parameter (number of buffers)");
         sscanf(argv[3],"%d",&fifo_num_buffers);
 
+#ifdef _WIN32
+        if(fifo_buffer_size<=0) return badsyntax("buffer_size <= 0 is invalid");
+        if(fifo_num_buffers<2) return badsyntax("number_of_buffers should be at least 2");
+        return win32_fifo(fifo_buffer_size, fifo_num_buffers);
+#else
         char** fifo_buffers = (char**)malloc(sizeof(char*)*fifo_num_buffers);
         for(int i=0;i<fifo_num_buffers;i++) fifo_buffers[i]=(char*)malloc(sizeof(char)*fifo_buffer_size);
 
@@ -527,6 +600,7 @@ int main(int argc, char *argv[])
         }
 
         return -1;
+#endif
 
     }
 
@@ -606,8 +680,8 @@ int main(int argc, char *argv[])
     if(!strcmp(argv[1],"convert_f_s24"))
     {
         int bigendian = (argc>2) && (!strcmp(argv[2],"--bigendian"));
-        unsigned char* s24buffer = (unsigned char*)malloc(sizeof(unsigned char)*the_bufsize*3);
         if(!sendbufsize(initialize_buffers())) return -2;
+        unsigned char* s24buffer = (unsigned char*)malloc(sizeof(unsigned char)*the_bufsize*3);
         for(;;)
         {
             FEOF_CHECK;
@@ -620,8 +694,8 @@ int main(int argc, char *argv[])
     if(!strcmp(argv[1],"convert_s24_f"))
     {
         int bigendian = (argc>2) && (!strcmp(argv[2],"--bigendian"));
-        unsigned char* s24buffer = (unsigned char*)malloc(sizeof(unsigned char)*the_bufsize*3);
         if(!sendbufsize(initialize_buffers())) return -2;
+        unsigned char* s24buffer = (unsigned char*)malloc(sizeof(unsigned char)*the_bufsize*3);
         for(;;)
         {
             FEOF_CHECK;
@@ -1602,7 +1676,7 @@ int main(int argc, char *argv[])
         if(benchmark) { errhead(); fprintf(stderr,"benchmarking..."); }
         FFT_PLAN_T* plan=make_fft_c2c(fft_size, windowed, output, 1, benchmark);
         if(benchmark) fprintf(stderr," done\n");
-        if(octave) printf("setenv(\"GNUTERM\",\"X11 noraise\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size);
+        if(octave) printf("setenv(\"GNUTERM\",\"" OCTAVE_GNUTERM "\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size);
         float *windowt;
         windowt = precalculate_window(fft_size, window);
         for(;;)
@@ -2206,10 +2280,8 @@ int main(int argc, char *argv[])
         else return badsyntax("need required parameter (--fifo <fifo>)");
         errhead(); fprintf(stderr, "initial squelch level is %g\n", squelch_level);
         if((argc<=5)||((argc>5)&&(strcmp(argv[4],"--outfifo")))) return badsyntax("need required parameter (--outfifo <fifo>)");
-        int fd2 = open(argv[5], O_WRONLY);
+        int fd2 = OPEN_NONBLOCK(argv[5], O_WRONLY);
         if(fd2==-1) return badsyntax("error while opening --outfifo");
-        int flags = fcntl(fd2, F_GETFL, 0);
-        fcntl(fd2, F_SETFL, flags | O_NONBLOCK);
         if(argc<=6) return badsyntax("need required parameter (use_every_nth)");
         sscanf(argv[6],"%d",&decimation);
         if(decimation<=0) return badsyntax("use_every_nth <= 0 is invalid");
@@ -2225,7 +2297,7 @@ int main(int argc, char *argv[])
             {
                 report_cntr=0;
                 power_value_buf_size=snprintf(power_value_buf,100,"%g\n",power);
-                write(fd2,power_value_buf,power_value_buf_size*sizeof(char));
+                WRITE_NONBLOCK(fd2,power_value_buf,power_value_buf_size*sizeof(char));
           }
             if(squelch_level==0||power>=squelch_level)
             {
@@ -2387,7 +2459,7 @@ int main(int argc, char *argv[])
         initialize_buffers();
         if(!sendbufsize(fft_size)) return -2;
 
-        printf("setenv(\"GNUTERM\",\"X11 noraise\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size);
+        printf("setenv(\"GNUTERM\",\"" OCTAVE_GNUTERM "\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size);
         for(;;)
         {
             FEOF_CHECK;
@@ -2401,6 +2473,7 @@ int main(int argc, char *argv[])
                 "y=abs(fftdata);\n"
                 "refreshdata;\n"
             );
+            TRY_YIELD;
         }
     }
 
@@ -2656,7 +2729,7 @@ int main(int argc, char *argv[])
         if(out_of_n_samples<samples_to_plot) return badsyntax("out_of_n_samples should be < samples_to_plot");
         int mode2d = 0;
         if(argc>4) mode2d = !strcmp(argv[4], "--2d"); 
-        complexf* read_buf = (complexf*)malloc(sizeof(complexf)*the_bufsize);
+        complexf* read_buf = (complexf*)calloc(samples_to_plot, sizeof(complexf));
 
         if(!sendbufsize(initialize_buffers())) return -2;
         for(;;)
@@ -3029,7 +3102,8 @@ int main(int argc, char *argv[])
             repeat_buffer[i]=current_val;
             TRY_YIELD;
         }
-        for(;;) fwrite(repeat_buffer, sizeof(unsigned char), argc-2, stdout);
+        while(fwrite(repeat_buffer, sizeof(unsigned char), argc-2, stdout)==argc-2);
+        return -1;
     }
 
     if(!strcmp(argv[1], "awgn_cc"))
@@ -3323,13 +3397,22 @@ int main(int argc, char *argv[])
     if(!strcmp(argv[1], "tee")) //<path> [buffers]
     {
         if(argc<=2) return badsyntax("required parameter <path> is missing.");
+#ifdef _WIN32
+        int teefd = OPEN_NONBLOCK(argv[2], O_WRONLY|O_CREAT|O_TRUNC);
+        if(teefd==-1) return badsyntax("<path> cannot be opened!");
+        #define TEE_WRITE(buf, size) WRITE_NONBLOCK(teefd, buf, size)
+#else
         FILE* teefile = fopen(argv[2],"w");
         if(!teefile) return badsyntax("<path> cannot be opened!");
+        #define TEE_WRITE(buf, size) fwrite(buf, sizeof(unsigned char), size, teefile)
+#endif
         errhead(); fprintf(stderr, "file opened: %s\n", argv[2]);
         int num_buffers=100;
         if(argc>3) sscanf(argv[3], "%d", &num_buffers);
         if(num_buffers<=0) return badsyntax("num_buffers should be > 0");
+#ifndef _WIN32
         SET_NONBLOCK(fileno(teefile));
+#endif
         if(!sendbufsize(initialize_buffers())) return -2;
         unsigned char* async_tee_buffers = malloc(sizeof(unsigned char)*the_bufsize*num_buffers);
         int current_buffer_read_cntr = 0;
@@ -3345,8 +3428,8 @@ int main(int argc, char *argv[])
             //errhead(); fprintf(stderr, "new fwrites\n");
             while(current_buffer_write_cntr!=current_buffer_read_cntr)
             {
-                int result = fwrite(async_tee_buffers+(the_bufsize*current_buffer_write_cntr)+current_byte_write_cntr, sizeof(unsigned char), the_bufsize-current_byte_write_cntr, teefile);
-                if(!result) { errhead(); fprintf(stderr, "\t fwrite tee zero, next turn\n"); break; }
+                int result = TEE_WRITE(async_tee_buffers+(the_bufsize*current_buffer_write_cntr)+current_byte_write_cntr, the_bufsize-current_byte_write_cntr);
+                if(result<=0) { errhead(); fprintf(stderr, "\t fwrite tee zero, next turn\n"); break; }
                 current_byte_write_cntr += result;
                 //errhead(); fprintf(stderr, "\tfwrite tee, current_byte_write_cntr = %d, current_buffer_write_cntr = %d, current_buffer_read_cntr = %d\n", 
                 //        current_byte_write_cntr, current_buffer_write_cntr, current_buffer_read_cntr);
@@ -3453,7 +3536,7 @@ int main(int argc, char *argv[])
         if(benchmark) { errhead(); fprintf(stderr,"benchmarking..."); }
         FFT_PLAN_T* plan=make_fft_r2c(fft_in_size, windowed, output, benchmark);
         if(benchmark) fprintf(stderr," done\n");
-        //if(octave) printf("setenv(\"GNUTERM\",\"X11 noraise\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size); // TODO
+        //if(octave) printf("setenv(\"GNUTERM\",\"" OCTAVE_GNUTERM "\");y=zeros(1,%d);semilogy(y,\"ydatasource\",\"y\");\n",fft_size); // TODO
         float *windowt;
         windowt = precalculate_window(fft_in_size, window);
         for(;;)
@@ -3553,8 +3636,9 @@ int main(int argc, char *argv[])
         {
             FEOF_CHECK;
             unsigned char cchar = input_buffer[input_index++]=(unsigned char)fgetc(stdin);
-            if(valid_values<pattern_values_length) { valid_values++; continue; }
             if(input_index>=pattern_values_length) input_index=0;
+            if(valid_values<pattern_values_length) valid_values++;
+            if(valid_values<pattern_values_length) continue;
             int match=1;
             //fprintf(stderr, "ov1: ");
             //for(int i=0;i<pattern_values_length;i++) fprintf(stderr, "%02x ",  input_buffer[i]);
@@ -3601,6 +3685,9 @@ int main(int argc, char *argv[])
         return 0;
     }
 
+#ifdef _WIN32
+    if(argv[1][0]=='?') return search_usage(argv[1]+1);
+#else
     if(argv[1][0]=='?' && argv[1][1]=='?')
     {
         char buffer[1000];
@@ -3618,13 +3705,25 @@ int main(int argc, char *argv[])
         system(buffer);
         return 0;
     }
+#endif
 
     if(argv[1][0]=='=')
     {
-        char buffer[100];
-        snprintf(buffer, 100-1, "python -c \"import os, sys\nfrom math import *\nprint %s\"", argv[1]+1);
+        //This syntax works with both python 2 and 3, and it is a single line because of cmd.exe.
+        char buffer[1000];
+        int length=snprintf(buffer, sizeof(buffer), "python -c \"import os, sys; from math import *; print(%s)\"", argv[1]+1);
+        if(length>=sizeof(buffer)) return badsyntax("expression is too long");
+#ifdef _WIN32
+        //Python writes \r\n line endings, which would end up in the result of $(csdr =...) in a shell.
+        FILE* python = _popen(buffer, "rt");
+        if(!python) return badsyntax("could not start python");
+        int c;
+        while((c=fgetc(python))!=EOF) putchar(c);
+        return _pclose(python);
+#else
         system(buffer);
         return 0;
+#endif
     }
 
     fprintf(stderr,"csdr: function name given in argument 1 (%s) does not exist. Possible causes:\n- You mistyped the commandline.\n- You need to update csdr to a newer version (if available).\n", argv[1]); return -1;

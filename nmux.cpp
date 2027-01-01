@@ -50,11 +50,23 @@ tsmpool* pool;
 pthread_cond_t wait_condition;
 pthread_mutex_t wait_mutex;
 
+std::vector<client_t*> clients;
+unsigned char* current_write_buffer;
+int index_in_current_write_buffer = 0;
+
+#ifdef _WIN32
+pthread_mutex_t clients_mutex; //clients are added by accept_thread(), and closed by the main thread
+#endif
+
 void sig_handler(int signo)
 {
 	fprintf(stderr, MSG_START "signal %d caught, exiting...\n", signo);
 	fflush(stderr);
+#ifdef _WIN32
+	_exit(0); //we are on a separate thread, and exit() could wait for the others forever
+#else
 	exit(0);
+#endif
 }
 
 int main(int argc, char* argv[])
@@ -108,6 +120,16 @@ int main(int argc, char* argv[])
 	if(bufsize<=0) print_exit(MSG_START "invalid value for --bufsize (should be >0)\n");
 	if(bufcnt<=0) print_exit(MSG_START "invalid value for --bufcnt (should be >0)\n");
 
+#ifdef _WIN32
+	_setmode(STDIN_FILENO, _O_BINARY);
+
+	signal(SIGINT, sig_handler);
+	signal(SIGTERM, sig_handler);
+	signal(SIGBREAK, sig_handler);
+
+	WSADATA wsa_data;
+	if(WSAStartup(MAKEWORD(2,2), &wsa_data)) print_exit(MSG_START "WSAStartup() failed\n");
+#else
 	//set signals
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));
@@ -117,16 +139,24 @@ int main(int argc, char* argv[])
 	sigaction(SIGQUIT, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
+#endif
 
 	struct sockaddr_in addr_host;
-    int listen_socket;
-	std::vector<client_t*> clients;
+    socket_t listen_socket;
 	clients.reserve(100);
     listen_socket=socket(AF_INET,SOCK_STREAM,0);
+	if(listen_socket == INVALID_SOCKET) socket_error_exit(MSG_START "cannot create socket");
 
 	int sockopt = 1;
+#ifdef _WIN32
+	//On Windows, SO_REUSEADDR would allow several processes to listen on the same port at the same time. The port
+	//can be reused right after nmux has exited even without that.
+	if( setsockopt(listen_socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&sockopt, sizeof(sockopt)) == -1 )
+		socket_error_exit(MSG_START "cannot set SO_EXCLUSIVEADDRUSE");
+#else
 	if( setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, (char *)&sockopt, sizeof(sockopt)) == -1 )
 		error_exit(MSG_START "cannot set SO_REUSEADDR");  //the best description on SO_REUSEADDR ever: http://stackoverflow.com/a/14388707/3182453
+#endif
 
 	memset(&addr_host,'0',sizeof(addr_host));
     addr_host.sin_family = AF_INET;
@@ -137,13 +167,39 @@ int main(int argc, char* argv[])
 		error_exit(MSG_START "invalid host address");
 
 	if( bind(listen_socket, (struct sockaddr*) &addr_host, sizeof(addr_host)) < 0 )
-		error_exit(MSG_START "cannot bind() address to the socket");
+		socket_error_exit(MSG_START "cannot bind() address to the socket");
 
 	if( listen(listen_socket, 10) == -1 )
-		error_exit(MSG_START "cannot listen() on socket");
+		socket_error_exit(MSG_START "cannot listen() on socket");
 
 	fprintf(stderr, MSG_START "listening on %s:%d\n", inet_ntoa(addr_host.sin_addr), host_port);
 
+	//Create tsmpool
+	pool = new tsmpool(bufsize, bufcnt);
+	if(!pool->is_ok()) print_exit(MSG_START "tsmpool failed to initialize\n");
+
+	current_write_buffer = (unsigned char*)pool->get_write_buffer();
+
+	//Create wait condition: client threads waiting for input data from the main thread will be
+	//	waiting on this condition. They will be woken up with pthread_cond_broadcast() if new
+	//	data arrives.
+	if(pthread_cond_init(&wait_condition, NULL)) 
+		print_exit(MSG_START "pthread_cond_init failed"); //cond_attrs is ignored by Linux
+	
+	if(pthread_mutex_init(&wait_mutex, NULL))
+		print_exit(MSG_START "pthread_mutex_t failed"); //cond_attrs is ignored by Linux
+
+#ifdef _WIN32
+	//select() only works with sockets on Windows, so new connections are accepted on a separate thread,
+	//while the main thread can block on reading stdin.
+	if(pthread_mutex_init(&clients_mutex, NULL))
+		print_exit(MSG_START "pthread_mutex_init failed\n");
+	pthread_t accept_pthread;
+	if(pthread_create(&accept_pthread, NULL, accept_thread, (void*)&listen_socket))
+		print_exit(MSG_START "pthread_create() failed for accept_thread\n");
+
+	for(;;) process_input();
+#else
 	struct sockaddr_in addr_cli;
 	socklen_t addr_cli_len = sizeof(addr_cli);
 	int new_socket;
@@ -157,22 +213,6 @@ int main(int argc, char* argv[])
 	//Set stdin and listen_socket to non-blocking
 	if(set_nonblocking(STDIN_FILENO) || set_nonblocking(listen_socket))
 		error_exit(MSG_START "cannot set_nonblocking()");
-
-	//Create tsmpool
-	pool = new tsmpool(bufsize, bufcnt);
-	if(!pool->is_ok()) print_exit(MSG_START "tsmpool failed to initialize\n");
-
-	unsigned char* current_write_buffer = (unsigned char*)pool->get_write_buffer();
-	int index_in_current_write_buffer = 0;
-
-	//Create wait condition: client threads waiting for input data from the main thread will be
-	//	waiting on this condition. They will be woken up with pthread_cond_broadcast() if new
-	//	data arrives.
-	if(pthread_cond_init(&wait_condition, NULL)) 
-		print_exit(MSG_START "pthread_cond_init failed"); //cond_attrs is ignored by Linux
-	
-	if(pthread_mutex_init(&wait_mutex, NULL))
-		print_exit(MSG_START "pthread_mutex_t failed"); //cond_attrs is ignored by Linux
 
 	for(;;)
 	{
@@ -188,97 +228,141 @@ int main(int argc, char* argv[])
 
 		//Is there a new client connection?
 		if( FD_ISSET(listen_socket, &select_fds) && ((new_socket = accept(listen_socket, (struct sockaddr*)&addr_cli, &addr_cli_len)) != -1) )
+			add_client(new_socket, &addr_cli);
+
+		if( FD_ISSET(STDIN_FILENO, &select_fds) ) process_input();
+	}
+#endif
+}
+
+#ifdef _WIN32
+void* accept_thread(void* param)
+{
+	socket_t listen_socket = *(socket_t*)param;
+	for(;;)
+	{
+		struct sockaddr_in addr_cli;
+		socklen_t addr_cli_len = sizeof(addr_cli);
+		socket_t new_socket = accept(listen_socket, (struct sockaddr*)&addr_cli, &addr_cli_len);
+		if(new_socket == INVALID_SOCKET)
 		{
-			if(NMUX_DEBUG) 
-			{
-				fprintf(stderr, "\x1b[1m\x1b[33mmainfor: clients before closing: ");
-				for(int i=0;i<clients.size();i++) fprintf(stderr, "%p ", clients[i]);
-				fprintf(stderr, "\x1b[0m\n");
-			}
-			if(NMUX_DEBUG) fprintf(stderr, "mainfor: accepted (socket = %d).\n", new_socket);
-			//Close all finished clients
-			for(int i=0;i<clients.size();i++)
-			{
-				if(clients[i]->status == CS_THREAD_FINISHED)
-				{
-                    if(pthread_detach(clients[i]->thread)!=0)
-                    {
-                        fprintf(stderr,"nmux pthread_detach failed for client %d\n", i);
-                        continue;
-                    }
-
-					if(NMUX_DEBUG) fprintf(stderr, "mainfor: client removed: %d\n", i);
-					//client destructor
-					pool->remove_thread(clients[i]->tsmthread);
-					clients.erase(clients.begin()+i);
-					i--;
-				}
-			}
-			if(NMUX_DEBUG) 
-			{
-				fprintf(stderr, "\x1b[1m\x1b[33mmainfor: clients after closing: ");
-				for(int i=0;i<clients.size();i++) fprintf(stderr, "%p ", clients[i]);
-				fprintf(stderr, "\x1b[0m\n");
-			}
-
-			//We're the parent, let's create a new client and initialize it
-			client_t* new_client = new client_t;
-			new_client->error = 0;
-			memcpy(&new_client->addr, &addr_cli, sizeof(struct sockaddr_in));
-			new_client->socket = new_socket;
-			new_client->status = CS_CREATED;
-			new_client->tsmthread = pool->register_thread();
-			new_client->lpool = pool;
-			new_client->sleeping = 0;
-			if(pthread_create(&new_client->thread, NULL, client_thread, (void*)new_client)==0)
-			{
-				clients.push_back(new_client);
-				fprintf(stderr, MSG_START "pthread_create() done, clients now: %d\n", (int)clients.size());
-			}
-			else
-			{
-				fprintf(stderr, MSG_START "pthread_create() failed.\n");
-				pool->remove_thread(new_client->tsmthread);
-				delete new_client;
-			}
+			//e.g. the client has disconnected before we got here
+			fprintf(stderr, MSG_START "accept() failed (error %d)\n", SOCKET_ERRNO);
+			Sleep(10);
+			continue;
 		}
+		pthread_mutex_lock(&clients_mutex);
+		add_client(new_socket, &addr_cli);
+		pthread_mutex_unlock(&clients_mutex);
+	}
+	return NULL;
+}
 
-		if( FD_ISSET(STDIN_FILENO, &select_fds) )
+void close_clients()
+{
+	//If the process just exited, Windows would reset the connections, and the clients could
+	//lose data that has already been sent to them.
+	pthread_mutex_lock(&clients_mutex);
+	for(int i=0;i<clients.size();i++)
+		if(clients[i]->status != CS_THREAD_FINISHED) shutdown(clients[i]->socket, SD_SEND);
+}
+#endif
+
+void add_client(socket_t new_socket, struct sockaddr_in* addr_cli)
+{
+	if(NMUX_DEBUG) 
+	{
+		fprintf(stderr, "\x1b[1m\x1b[33mmainfor: clients before closing: ");
+		for(int i=0;i<clients.size();i++) fprintf(stderr, "%p ", clients[i]);
+		fprintf(stderr, "\x1b[0m\n");
+	}
+	if(NMUX_DEBUG) fprintf(stderr, "mainfor: accepted (socket = %d).\n", (int)new_socket);
+	//Close all finished clients
+	for(int i=0;i<clients.size();i++)
+	{
+		if(clients[i]->status == CS_THREAD_FINISHED)
 		{
-			if(index_in_current_write_buffer >= bufsize)
-			{
-				if(NMUX_DEBUG) fprintf(stderr, "mainfor: gwbing...");
-				current_write_buffer = (unsigned char*)pool->get_write_buffer();
-				if(NMUX_DEBUG) fprintf(stderr, "gwbed.\nmainfor: cond broadcasting...");
-				pthread_mutex_lock(&wait_mutex);
-				pthread_cond_broadcast(&wait_condition); 
-				pthread_mutex_unlock(&wait_mutex);
-				if(NMUX_DEBUG) fprintf(stderr, "cond broadcasted.\n");
-					//Shouldn't we do it after we put data in?
-					//	No, on get_write_buffer() actually the previous buffer is getting available 
-					//	for read for threads that wait for new data (wait on global pthead mutex 
-					//	wait_condition). 
-				index_in_current_write_buffer = 0;
-			}
+            if(pthread_detach(clients[i]->thread)!=0)
+            {
+                fprintf(stderr,"nmux pthread_detach failed for client %d\n", i);
+                continue;
+            }
 
-			if(NMUX_DEBUG) fprintf(stderr, "mainfor: reading...\n");
-			int read_ret = read(STDIN_FILENO, current_write_buffer + index_in_current_write_buffer, bufsize - index_in_current_write_buffer);
-			if(NMUX_DEBUG) fprintf(stderr, "read %d\n", read_ret);
-			if(read_ret>0)
-			{
-				index_in_current_write_buffer += read_ret;
-			}
-			else if(read_ret==0)
-			{
-				//End of input stream, close clients and exit
-				print_exit(MSG_START "(main thread/for) end input stream, exiting.\n");
-			}
-			else if(read_ret==-1)
-			{
-				if(errno == EAGAIN) { if(NMUX_DEBUG) fprintf(stderr, "mainfor: read EAGAIN\n"); /* seems like select would block forever, so we just read again */ }
-				else error_exit(MSG_START "(main thread/for) error in read(), exiting.\n");
-			}
+			if(NMUX_DEBUG) fprintf(stderr, "mainfor: client removed: %d\n", i);
+			//client destructor
+			pool->remove_thread(clients[i]->tsmthread);
+			delete clients[i];
+			clients.erase(clients.begin()+i);
+			i--;
 		}
+	}
+	if(NMUX_DEBUG) 
+	{
+		fprintf(stderr, "\x1b[1m\x1b[33mmainfor: clients after closing: ");
+		for(int i=0;i<clients.size();i++) fprintf(stderr, "%p ", clients[i]);
+		fprintf(stderr, "\x1b[0m\n");
+	}
+
+	//We're the parent, let's create a new client and initialize it
+	client_t* new_client = new client_t;
+	new_client->error = 0;
+	memcpy(&new_client->addr, addr_cli, sizeof(struct sockaddr_in));
+	new_client->socket = new_socket;
+	new_client->status = CS_CREATED;
+	new_client->tsmthread = pool->register_thread();
+	new_client->lpool = pool;
+	new_client->sleeping = 0;
+	if(pthread_create(&new_client->thread, NULL, client_thread, (void*)new_client)==0)
+	{
+		clients.push_back(new_client);
+		fprintf(stderr, MSG_START "pthread_create() done, clients now: %d\n", (int)clients.size());
+	}
+	else
+	{
+		fprintf(stderr, MSG_START "pthread_create() failed.\n");
+		pool->remove_thread(new_client->tsmthread);
+		closesocket(new_socket);
+		delete new_client;
+	}
+}
+
+void process_input()
+{
+	if(index_in_current_write_buffer >= bufsize)
+	{
+		if(NMUX_DEBUG) fprintf(stderr, "mainfor: gwbing...");
+		current_write_buffer = (unsigned char*)pool->get_write_buffer();
+		if(NMUX_DEBUG) fprintf(stderr, "gwbed.\nmainfor: cond broadcasting...");
+		pthread_mutex_lock(&wait_mutex);
+		pthread_cond_broadcast(&wait_condition); 
+		pthread_mutex_unlock(&wait_mutex);
+		if(NMUX_DEBUG) fprintf(stderr, "cond broadcasted.\n");
+			//Shouldn't we do it after we put data in?
+			//	No, on get_write_buffer() actually the previous buffer is getting available 
+			//	for read for threads that wait for new data (wait on global pthead mutex 
+			//	wait_condition). 
+		index_in_current_write_buffer = 0;
+	}
+
+	if(NMUX_DEBUG) fprintf(stderr, "mainfor: reading...\n");
+	int read_ret = read(STDIN_FILENO, current_write_buffer + index_in_current_write_buffer, bufsize - index_in_current_write_buffer);
+	if(NMUX_DEBUG) fprintf(stderr, "read %d\n", read_ret);
+	if(read_ret>0)
+	{
+		index_in_current_write_buffer += read_ret;
+	}
+	else if(read_ret==0)
+	{
+		//End of input stream, close clients and exit
+#ifdef _WIN32
+		close_clients();
+#endif
+		print_exit(MSG_START "(main thread/for) end input stream, exiting.\n");
+	}
+	else if(read_ret==-1)
+	{
+		if(errno == EAGAIN) { if(NMUX_DEBUG) fprintf(stderr, "mainfor: read EAGAIN\n"); /* seems like select would block forever, so we just read again */ }
+		else error_exit(MSG_START "(main thread/for) error in read(), exiting.\n");
 	}
 }
 
@@ -289,7 +373,7 @@ void* client_thread (void* param)
 	this_client->status = CS_THREAD_RUNNING;
 	int retval;
 	tsmpool* lpool = this_client->lpool;
-	if(NMUX_DEBUG) fprintf(stderr, "client %p: socket = %d!\n", param, this_client->socket);
+	if(NMUX_DEBUG) fprintf(stderr, "client %p: socket = %d!\n", param, (int)this_client->socket);
 
 	if(NMUX_DEBUG) fprintf(stderr, "client %p: poll init...", param);
 	struct pollfd pollfds[1];
@@ -299,8 +383,8 @@ void* client_thread (void* param)
 	if(NMUX_DEBUG) fprintf(stderr, "client poll inited.\n");
 
 	//Set this_client->socket to non-blocking
-	if(set_nonblocking(this_client->socket))
-		error_exit(MSG_START "cannot set_nonblocking() on this_client->socket");
+	if(set_socket_nonblocking(this_client->socket))
+		socket_error_exit(MSG_START "cannot set_socket_nonblocking() on this_client->socket");
 
 	int client_buffer_index = 0;
 	int client_goto_source = 0;
@@ -336,9 +420,9 @@ void* client_thread (void* param)
 		if(NMUX_DEBUG) fprintf(stderr, "client sent.\n");
 		if(ret == -1) 
 		{
-			switch(errno)
+			switch(SOCKET_ERRNO)
 			{
-				case EAGAIN: break;
+				case SOCKET_EAGAIN: break;
 				default: client_goto_source = 2; goto client_thread_exit;
 			}
 		}
@@ -346,12 +430,30 @@ void* client_thread (void* param)
 	}
 
 client_thread_exit:
-	fprintf(stderr, "client %p: CS_THREAD_FINISHED, client_goto_source = %d, errno = %d", param, client_goto_source, errno);
+	fprintf(stderr, "client %p: CS_THREAD_FINISHED, client_goto_source = %d, errno = %d\n", param, client_goto_source, SOCKET_ERRNO);
+	closesocket(this_client->socket);
 	this_client->status = CS_THREAD_FINISHED;
 	pthread_exit(NULL);
 	return NULL;
 }
 
+
+#ifdef _WIN32
+int set_socket_nonblocking(socket_t socket)
+{
+	u_long on = 1;
+	return ioctlsocket(socket, FIONBIO, &on) != 0;
+}
+
+void socket_error_exit(const char* why)
+{
+	fprintf(stderr, "%s (Windows Sockets error %d)\n", why, SOCKET_ERRNO);
+	exit(1);
+}
+#else
+int set_socket_nonblocking(socket_t socket) { return set_nonblocking(socket); }
+
+void socket_error_exit(const char* why) { error_exit(why); }
 
 int set_nonblocking(int fd)
 {
@@ -361,6 +463,12 @@ int set_nonblocking(int fd)
 			return 0;
 	return 1;
 }
+
+void maxfd(int* maxfd, int fd)
+{
+	if(fd>=*maxfd) *maxfd=fd+1;
+}
+#endif
 
 void error_exit(const char* why)
 {
@@ -372,9 +480,4 @@ void print_exit(const char* why)
 {
 	fprintf(stderr, "%s", why);
 	exit(1);
-}
-
-void maxfd(int* maxfd, int fd)
-{
-	if(fd>=*maxfd) *maxfd=fd+1;
 }

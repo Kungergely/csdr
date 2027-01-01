@@ -2436,15 +2436,25 @@ void convert_s24_f(unsigned char* input, float* output, int input_size, int bige
     }
 }
 
+#ifdef _WIN32
+//There is no /dev/urandom, but advapi32.dll exports a function (also known as RtlGenRandom) that does the same.
+unsigned char __stdcall SystemFunction036(void* buffer, unsigned long size);
+#define READ_RANDOM(buffer, size, status) SystemFunction036(buffer, size)
+#define RANDOM_SOURCE "NUL" //it is not read, but init_get_random_samples_f() should return a valid FILE*
+#else
+#define READ_RANDOM(buffer, size, status) fread(buffer, 1, size, status)
+#define RANDOM_SOURCE "/dev/urandom"
+#endif
+
 FILE* init_get_random_samples_f()
 {
-    return fopen("/dev/urandom", "r");
+    return fopen(RANDOM_SOURCE, "r");
 }
 
 void get_random_samples_f(float* output, int output_size, FILE* status)
 {
     int* pioutput = (int*)output;
-    fread((unsigned char*)output, sizeof(float), output_size, status);
+    READ_RANDOM((unsigned char*)output, sizeof(float)*output_size, status);
     for(int i=0;i<output_size;i++)
     {
         float tempi = pioutput[i];
@@ -2455,7 +2465,7 @@ void get_random_samples_f(float* output, int output_size, FILE* status)
 void get_random_gaussian_samples_c(complexf* output, int output_size, FILE* status)
 {
     int* pioutput = (int*)output;
-    fread((unsigned char*)output, sizeof(complexf), output_size, status);
+    READ_RANDOM((unsigned char*)output, sizeof(complexf)*output_size, status);
     for(int i=0;i<output_size;i++)
     {
         float u1 = 0.5+0.49999999*(((float)pioutput[2*i])/(float)INT_MAX);
@@ -2474,7 +2484,7 @@ int firdes_cosine_f(float* taps, int taps_length, int samples_per_symbol)
 {
     //needs a taps_length 2 × samples_per_symbol + 1
     int middle_i=taps_length/2;
-    for(int i=0;i<samples_per_symbol;i++) taps[middle_i+i]=taps[middle_i-i]=(1+cos(PI*i/(float)samples_per_symbol))/2;
+    for(int i=0;i<=samples_per_symbol;i++) taps[middle_i+i]=taps[middle_i-i]=(1+cos(PI*i/(float)samples_per_symbol))/2;
     //for(int i=0;i<taps_length;i++) taps[i]=powf(taps[i],2);
     normalize_fir_f(taps, taps, taps_length);
 }
@@ -2501,7 +2511,7 @@ void plain_interpolate_cc(complexf* input, complexf* output, int input_size, int
     for(int i=0;i<input_size;i++)
     {
         output[i*interpolation]=input[i];
-        bzero(output+(interpolation*i)+1, (interpolation-1)*sizeof(complexf));
+        memset(output+(interpolation*i)+1, 0, (interpolation-1)*sizeof(complexf));
     }
 }
 

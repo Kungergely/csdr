@@ -28,7 +28,7 @@ How to compile
     make
     sudo make install
 
-The project was only tested on Linux. It has the following dependencies: `libfftw3-dev`
+These are the steps for Linux. For Windows, see <a href="#compiling-on-windows">below</a>. It has the following dependencies: `libfftw3-dev`
 
 If you compile on ARM, please edit the Makefile and tailor `PARAMS_NEON` for your CPU.
 
@@ -39,6 +39,31 @@ If you compile `fftw3` from sources for use with `libcsdr`, you need to configur
     ./configure --enable-float
 
 (This is for `fftw3`, not `libcsdr`. You do not need to run the configure script before compiling `libcsdr`.)
+
+### Compiling on Windows
+
+`csdr`, `nmux` and `libcsdr` can be built as native 64-bit Windows programs with [MSYS2](https://www.msys2.org/).
+
+1. Open the *MSYS2 UCRT64* shell from the Start menu. (It will not work from the *MSYS2 MSYS* shell.)
+2. Install the dependencies:
+
+        pacman -S --needed git make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-fftw
+
+3. Run `make` in the directory of the repo.
+
+This creates `csdr.exe`, `nmux.exe`, and `libcsdr.dll` (along with its import library, `libcsdr.dll.a`). They are statically linked, so you can copy them anywhere, they do not need MSYS2 to run. To make them available in the UCRT64 shell, you can also run `make install`.
+
+If your CPU does not support SSE4.2, use `make WIN_ARCH=-march=x86-64`. Do not enable AVX (e.g. with `-march=native`), as `gcc` does not align the stack properly for it on 64-bit Windows, which can result in crashes.
+
+It is also possible to cross-compile on Linux with `make CROSS=x86_64-w64-mingw32-`, if you have a MinGW-w64 toolchain with POSIX threads, and `fftw3` compiled for it.
+
+What is different on Windows:
+
+- Build your DSP chains in the MSYS2 shell, in `cmd`, or in PowerShell 7.4 or newer. Older versions of PowerShell corrupt binary data in pipes.
+- Instead of FIFOs created by `mkfifo`, use <a href="#named-pipes-on-windows">named pipes</a>.
+- `csdr fifo` needs at least 2 buffers. It exits at the end of the input, after writing out everything that is still in the circular buffer.
+- `csdr =<expression>` needs `python` to be in the `PATH`.
+- `ddcd` is not supported.
 
 Credits
 -------
@@ -1330,6 +1355,11 @@ Unlike `tee`, if it fails to flush the data to the file, it still flushes it to 
     rtl_sdr - | csdr tee /tmp/csdr_fifo | csdr dump_u8
     cat /tmp/csdr_fifo | csdr convert_u8_f | csdr dump_f
 
+On Windows, use a <a href="#named-pipes-on-windows">named pipe</a> instead of the FIFO. The equivalent of the example above in `cmd` is:
+
+    rtl_sdr - | csdr tee \\.\pipe\csdr_fifo | csdr dump_u8
+    csdr convert_u8_f < \\.\pipe\csdr_fifo | csdr dump_f
+
 How the data flow looks like:
 
     rtl_sdr --> tee --> dump_u8
@@ -1375,9 +1405,7 @@ Another solution is using single quotes to wrap the expression:
 Current version of `csdr` executes the following python script for this function:
 
 ```python
-import os, sys
-from math import *
-print <evaluate_python_expression>
+import os, sys; from math import *; print(<evaluate_python_expression>)
 ```
 
 This means that one can also call math functions like `sqrt()`.
@@ -1403,6 +1431,29 @@ By writing to the given FIFO file with the syntax below, you can control the shi
     <low_cut> <high_cut>\n
 
 E.g. you can send `-0.05 0.02\n`
+
+##### Named pipes on Windows
+
+On Windows, named pipes are used in place of FIFOs. You can use a path of the form `\\.\pipe\<any_name>` wherever `csdr` expects a FIFO: for `--fifo`, for `--outfifo` and for `csdr tee`. In the MSYS2 shell, put it between single quotes:
+
+    csdr shift_addition_cc --fifo '\\.\pipe\shift'
+
+There is no need for `mkfifo`. If the pipe does not exist yet, `csdr` creates it; if another program has already created it, `csdr` connects to it. Then you can send commands to it from any program that can open the pipe as a file, e.g. from `cmd`:
+
+    echo -0.3 > \\.\pipe\shift
+
+or from Python:
+
+```python
+with open(r'\\.\pipe\shift', 'w') as f: f.write('-0.3\n')
+```
+
+Just like with a FIFO:
+
+- programs can open and close the pipe any number of times while `csdr` is running, or they can keep it open and send several commands,
+- with `--outfifo` and `csdr tee`, `csdr` waits at startup until something opens the pipe for reading, and it exits if the reader closes the pipe.
+
+Files created by the `mkfifo` command of MSYS2 do not work, as only MSYS2 programs can use them.
 
 #### Buffer sizes
 
@@ -1486,6 +1537,12 @@ The repo also contains a command line tool called `nmux`, which is a TCP stream 
 * `--port (-p), --address (-a):` TCP port and address to listen.
 * `--bufsize (-b), --bufcnt (-n)`: Internal buffer size and count.
 * `--help (-h)`: Show help message.
+
+Example (on both Linux and Windows):
+
+    rtl_sdr -s 240000 -f 89500000 -g 20 - | nmux --port 4951 --address 127.0.0.1
+
+Clients that are too slow to keep up with the input skip some data. When the input ends, `nmux` closes all connections and exits.
 
 `nmux` was originally written for use in OpenWebRX.
 

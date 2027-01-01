@@ -47,6 +47,46 @@ SOVERSION = 0.15
 PARSEVECT ?= yes
 
 .PHONY: clean-vect clean codequality checkdocs v
+
+# Native Windows build, see README.md. Use the UCRT64 environment of MSYS2, or cross-compile on Linux:
+#    make CROSS=x86_64-w64-mingw32-
+WIN_CC = $(CROSS)gcc
+WIN_CXX = $(CROSS)g++
+ifneq ($(findstring mingw,$(shell $(WIN_CC) -dumpmachine)),)
+
+# Do not enable AVX here (e.g. by -march=native): gcc does not align the stack properly for it on 64-bit Windows,
+# so the program can crash.
+WIN_ARCH ?= -march=x86-64-v2
+WIN_CFLAGS = -O3 -ffast-math $(WIN_ARCH) -mfpmath=sse -g -DUSE_FFTW -DLIBCSDR_GPL -DUSE_IMA_ADPCM $(PARAMS_MISC) -Wno-format
+# We link statically, so that the results can be used outside of MSYS2, without any additional DLLs.
+WIN_LDFLAGS ?= -static
+WIN_LIBCSDR_DEPS = libcsdr_wrapper.c libcsdr.c libcsdr_gpl.c ima_adpcm.c fastddc.c fft_fftw.c \
+	libcsdr.h libcsdr_gpl.h ima_adpcm.h fastddc.h fft_fftw.h predefined.h
+
+all: codequality csdr.exe nmux.exe libcsdr.dll
+# e.g. /ucrt64
+ifneq ($(MINGW_PREFIX),)
+PREFIX = $(MINGW_PREFIX)
+endif
+.PHONY: csdr nmux install uninstall
+csdr: csdr.exe
+nmux: nmux.exe
+csdr.exe: csdr.c win32_compat.c win32_compat.h $(WIN_LIBCSDR_DEPS)
+	$(WIN_CC) -std=gnu99 $(WIN_CFLAGS) csdr.c win32_compat.c $(LIBSOURCES) $(WIN_LDFLAGS) -lfftw3f -lwinmm -lpthread -lm -o $@
+nmux.exe: nmux.cpp nmux.h tsmpool.cpp tsmpool.h
+	$(WIN_CXX) $(WIN_CFLAGS) nmux.cpp tsmpool.cpp $(WIN_LDFLAGS) -lws2_32 -lpthread -o $@
+libcsdr.dll: $(WIN_LIBCSDR_DEPS)
+	$(WIN_CC) -std=gnu99 $(WIN_CFLAGS) $(LIBSOURCES) -shared -Wl,--out-implib,libcsdr.dll.a $(WIN_LDFLAGS) -lfftw3f -lm -o $@
+clean: clean-vect
+	rm -f csdr.exe nmux.exe libcsdr.dll libcsdr.dll.a *.o
+install: all
+	install -m 0755 csdr.exe nmux.exe libcsdr.dll csdr-fm $(PREFIX)/bin
+	install -m 0644 libcsdr.dll.a $(PREFIX)/lib
+uninstall:
+	rm -f $(addprefix $(PREFIX)/bin/,csdr.exe nmux.exe libcsdr.dll csdr-fm) $(PREFIX)/lib/libcsdr.dll.a
+
+else
+
 all: codequality csdr nmux
 libcsdr.so: fft_fftw.c fft_rpi.c libcsdr_wrapper.c libcsdr.c libcsdr_gpl.c fastddc.c fastddc.h  fft_fftw.h  fft_rpi.h  ima_adpcm.h  libcsdr_gpl.h  libcsdr.h  predefined.h
 	@echo NOTE: you may have to manually edit Makefile to optimize for your CPU \(especially if you compile on ARM, please edit PARAMS_NEON\).
@@ -58,7 +98,7 @@ libcsdr.so: fft_fftw.c fft_rpi.c libcsdr_wrapper.c libcsdr.c libcsdr_gpl.c fastd
 ifeq ($(PARSEVECT),yes)
 	-./parsevect dumpvect*.vect
 endif
-csdr: csdr.c libcsdr.so
+csdr: csdr.c win32_compat.h libcsdr.so
 	gcc -std=gnu99 $(PARAMS_LOOPVECT) $(PARAMS_SIMD) csdr.c $(PARAMS_LIBS) -L. -lcsdr $(PARAMS_MISC) -o csdr
 ddcd: ddcd.cpp libcsdr.so ddcd.h
 	g++ $(PARAMS_LOOPVECT) $(PARAMS_SIMD) ddcd.cpp $(PARAMS_LIBS) -L. -lcsdr -lpthread $(PARAMS_MISC) -o ddcd
@@ -81,6 +121,7 @@ install: all
 uninstall:
 	rm $(PREFIX)/lib/libcsdr.so.$(SOVERSION) $(PREFIX)/bin/csdr $(PREFIX)/bin/csdr-fm
 	ldconfig
+endif
 disasm:
 	objdump -S libcsdr.so.$(SOVERSION) > libcsdr.disasm
 emcc-clean:
