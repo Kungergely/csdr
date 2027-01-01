@@ -29,11 +29,13 @@ float shift_addition_cc(complexf *input, complexf* output, int input_size, shift
 	//The original idea was taken from wdsp:
 	//http://svn.tapr.org/repos_sdr_hpsdr/trunk/W5WC/PowerSDR_HPSDR_mRX_PS/Source/wdsp/shift.c
 
-	//However, this method introduces noise (from floating point rounding errors), which increases until the end of the buffer.
+	//This method introduces noise from rounding errors, which increases until the end of the buffer, so we need to use double precision.
 	//fprintf(stderr, "cosd=%g sind=%g\n", d.cosdelta, d.sindelta);
-	float cosphi=cos(starting_phase);
-	float sinphi=sin(starting_phase);
-	float cosphi_last, sinphi_last;
+	double cosphi=cos(starting_phase);
+	double sinphi=sin(starting_phase);
+	double cosphi_last, sinphi_last;
+	double cosdelta=cos(d.rate*M_PI); //the values in d have lower precision
+	double sindelta=sin(d.rate*M_PI);
 	for(int i=0;i<input_size;i++) //@shift_addition_cc: work
 	{
 		iof(output,i)=cosphi*iof(input,i)-sinphi*qof(input,i);
@@ -42,13 +44,11 @@ float shift_addition_cc(complexf *input, complexf* output, int input_size, shift
 		//cos(phi+delta)=cos(phi)cos(delta)-sin(phi)*sin(delta)
 		cosphi_last=cosphi;
 		sinphi_last=sinphi;
-		cosphi=cosphi_last*d.cosdelta-sinphi_last*d.sindelta;
-		sinphi=sinphi_last*d.cosdelta+cosphi_last*d.sindelta;
+		cosphi=cosphi_last*cosdelta-sinphi_last*sindelta;
+		sinphi=sinphi_last*cosdelta+cosphi_last*sindelta;
 	}
-	starting_phase+=d.rate*PI*input_size;
-	while(starting_phase>PI) starting_phase-=2*PI; //@shift_addition_cc: normalize starting_phase
-	while(starting_phase<-PI) starting_phase+=2*PI;
-	return starting_phase;
+	//also in double precision, otherwise there would be a small phase jump at the end of every buffer
+	return remainder(starting_phase+d.rate*M_PI*input_size, 2*M_PI);
 }
 
 float shift_addition_fc(float *input, complexf* output, int input_size, shift_addition_data_t d, float starting_phase)
@@ -56,11 +56,13 @@ float shift_addition_fc(float *input, complexf* output, int input_size, shift_ad
 	//The original idea was taken from wdsp:
 	//http://svn.tapr.org/repos_sdr_hpsdr/trunk/W5WC/PowerSDR_HPSDR_mRX_PS/Source/wdsp/shift.c
 
-	//However, this method introduces noise (from floating point rounding errors), which increases until the end of the buffer.
+	//This method introduces noise from rounding errors, which increases until the end of the buffer, so we need to use double precision.
 	//fprintf(stderr, "cosd=%g sind=%g\n", d.cosdelta, d.sindelta);
-	float cosphi=cos(starting_phase);
-	float sinphi=sin(starting_phase);
-	float cosphi_last, sinphi_last;
+	double cosphi=cos(starting_phase);
+	double sinphi=sin(starting_phase);
+	double cosphi_last, sinphi_last;
+	double cosdelta=cos(d.rate*M_PI); //the values in d have lower precision
+	double sindelta=sin(d.rate*M_PI);
 	for(int i=0;i<input_size;i++) //@shift_addition_cc: work
 	{
 		iof(output,i)=cosphi*input[i];
@@ -69,13 +71,11 @@ float shift_addition_fc(float *input, complexf* output, int input_size, shift_ad
 		//cos(phi+delta)=cos(phi)cos(delta)-sin(phi)*sin(delta)
 		cosphi_last=cosphi;
 		sinphi_last=sinphi;
-		cosphi=cosphi_last*d.cosdelta-sinphi_last*d.sindelta;
-		sinphi=sinphi_last*d.cosdelta+cosphi_last*d.sindelta;
+		cosphi=cosphi_last*cosdelta-sinphi_last*sindelta;
+		sinphi=sinphi_last*cosdelta+cosphi_last*sindelta;
 	}
-	starting_phase+=d.rate*PI*input_size;
-	while(starting_phase>PI) starting_phase-=2*PI; //@shift_addition_cc: normalize starting_phase
-	while(starting_phase<-PI) starting_phase+=2*PI;
-	return starting_phase;
+	//also in double precision, otherwise there would be a small phase jump at the end of every buffer
+	return remainder(starting_phase+d.rate*M_PI*input_size, 2*M_PI);
 }
 
 shift_addition_data_t shift_addition_init(float rate)
@@ -132,11 +132,13 @@ decimating_shift_addition_status_t decimating_shift_addition_cc(complexf *input,
 {
 	//The original idea was taken from wdsp:
 	//http://svn.tapr.org/repos_sdr_hpsdr/trunk/W5WC/PowerSDR_HPSDR_mRX_PS/Source/wdsp/shift.c
-	//However, this method introduces noise (from floating point rounding errors), which increases until the end of the buffer.
+	//This method introduces noise from rounding errors, which increases until the end of the buffer, so we need to use double precision.
 	//fprintf(stderr, "cosd=%g sind=%g\n", d.cosdelta, d.sindelta);
-	float cosphi=cos(s.starting_phase);
-	float sinphi=sin(s.starting_phase);
-	float cosphi_last, sinphi_last;
+	double cosphi=cos(s.starting_phase);
+	double sinphi=sin(s.starting_phase);
+	double cosphi_last, sinphi_last;
+	double cosdelta=cos(d.rate*M_PI); //the values in d have lower precision
+	double sindelta=sin(d.rate*M_PI);
 	int i;
 	int k=0;
 	for(i=s.decimation_remain;i<input_size;i+=decimation) //@shift_addition_cc: work
@@ -148,14 +150,12 @@ decimating_shift_addition_status_t decimating_shift_addition_cc(complexf *input,
 		//cos(phi+delta)=cos(phi)cos(delta)-sin(phi)*sin(delta)
 		cosphi_last=cosphi;
 		sinphi_last=sinphi;
-		cosphi=cosphi_last*d.cosdelta-sinphi_last*d.sindelta;
-		sinphi=sinphi_last*d.cosdelta+cosphi_last*d.sindelta;
+		cosphi=cosphi_last*cosdelta-sinphi_last*sindelta;
+		sinphi=sinphi_last*cosdelta+cosphi_last*sindelta;
 	}
 	s.decimation_remain=i-input_size;
-	s.starting_phase+=d.rate*PI*k;
+	s.starting_phase=remainder(s.starting_phase+d.rate*M_PI*k, 2*M_PI);
 	s.output_size=k;
-	while(s.starting_phase>PI) s.starting_phase-=2*PI; //@shift_addition_cc: normalize starting_phase
-	while(s.starting_phase<-PI) s.starting_phase+=2*PI;
 	return s;
 }
 
@@ -172,12 +172,8 @@ float agc_ff(float* input, float* output, int input_size, float reference, float
 
 			max_gain = pow(2, adc_bits)
 				max_gain should be no more than the dynamic range of your A/D converter.
-			gain_filter_alpha = 1 / ((fs/(2*PI*fc))+1)
-
-			>>> 1 / ((48000./(2*3.141592654*100))+1)
-			0.012920836043344543
-			>>> 1 / ((48000./(2*3.141592654*10))+1)
-			0.0013072857061786625
+			gain_filter_alpha = 0.999
+				the gain increases by a factor of (1+decay_rate+1-gain_filter_alpha) per sample, after hang_time is over.
 
 
 		Literature:
@@ -200,15 +196,15 @@ float agc_ff(float* input, float* output, int input_size, float reference, float
 		//The error is the difference between the required gain at the actual sample, and the previous gain value.
 		//We actually use an envelope detector.
 		input_abs=fabs(input[i]);
-		error=reference/input_abs-gain;
 
-		if(input[i]!=0) //We skip samples containing 0, as the gain would be infinity for those to keep up with the reference.
+		if(input_abs!=0) //We skip samples containing 0, as the gain would be infinity for those to keep up with the reference.
 		{
+			error=reference/input_abs-gain;
 			//An AGC is something nonlinear that's easier to implement in software:
-			//if the amplitude decreases, we increase the gain by minimizing the gain error by attack_rate.
-			//We also have a decay_rate that comes into consideration when the amplitude increases.
+			//if the amplitude increases, we decrease the gain by minimizing the gain error by attack_rate.
+			//We also have a decay_rate that comes into consideration when the amplitude decreases.
 			//The higher these rates are, the faster is the response of the AGC to amplitude changes.
-			//However, attack_rate should be higher than the decay_rate as we want to avoid clipping signals.
+			//However, attack_rate should be higher than the decay_rate as we want to avoid clipping signals
 			//that had a sudden increase in their amplitude.
 			//It's also important to note that this algorithm has an exponential gain ramp.
 
@@ -242,19 +238,15 @@ float agc_ff(float* input, float* output, int input_size, float reference, float
 					hang_counter--;
 					dgain=0; //..until then, AGC is inactive and gain doesn't change.
 				}
-				else dgain=error*decay_rate; //If the signal level decreases, we increase the gain quite slowly.
+				else dgain=gain*(decay_rate+1-gain_filter_alpha); //If the signal level decreases, we increase the gain quite slowly.
+				//(The speed must not depend on the error: it is a huge number at every zero crossing of the signal.)
 			}
 			gain=gain+dgain;
 			//fprintf(stderr,"g=%f dg=%f\n",gain,dgain);
 		}
 		if(gain>max_gain) gain=max_gain; //We also have to limit our gain, it can't be infinity.
 		if(gain<0) gain=0;
-		//output[i]=gain*input[i]; //Here we do the actual scaling of the samples.
-		//Here we do the actual scaling of the samples, but we run an IIR filter on the gain values:
-		output[i]=(gain=gain+last_gain-gain_filter_alpha*last_gain)*input[i]; //dc-pass-filter: freqz([1 -1],[1 -0.99]) y[i]=x[i]+y[i-1]-alpha*x[i-1]
-		//output[i]=input[i]*(last_gain+gain_filter_alpha*(gain-last_gain)); //LPF
-
-		last_gain=gain;
+		output[i]=gain*input[i]; //Here we do the actual scaling of the samples.
 	}
 	return gain; //this will be the last_gain next time
 }

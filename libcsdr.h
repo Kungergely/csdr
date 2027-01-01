@@ -106,6 +106,29 @@ int fir_interpolate_cc(complexf *input, complexf *output, int input_size, int in
 int deemphasis_nfm_ff (float* input, float* output, int input_size, int sample_rate);
 float deemphasis_wfm_ff (float* input, float* output, int input_size, float tau, int sample_rate, float last_output);
 
+//Low-pass filter that can be evaluated at any position between two samples
+typedef struct polyphase_lowpass_s
+{
+    int taps_length;
+    float* taps; //(POLYPHASE_PHASES+1) x taps_length
+} polyphase_lowpass_t;
+
+int polyphase_lowpass_init(polyphase_lowpass_t* f, double pass, double stop);
+float polyphase_lowpass_ff(polyphase_lowpass_t* f, float* input, double where);
+
+typedef struct resampling_decimator_ff_s
+{
+    double rate;
+    polyphase_lowpass_t filter;
+    float* history;
+    int history_size;
+    double next_output_pos; //position of the next output sample in the history buffer
+    int output_size;        //number of output samples written by the last call
+} resampling_decimator_ff_t;
+
+int resampling_decimator_ff_init(resampling_decimator_ff_t* d, double rate, int max_input_size);
+void resampling_decimator_ff(float* input, float* output, int input_size, resampling_decimator_ff_t* d);
+
 typedef struct wfm_stereo_s
 {
     //parameters
@@ -126,12 +149,10 @@ typedef struct wfm_stereo_s
     int is_stereo;          //pilot has been detected
     float stereo_gain;      //0: mono ... 1: full stereo
     //resampling low-pass filter, applied to both the sum and the difference signal
-    int taps_length;
-    float* taps;            //(WFM_STEREO_PHASES+1) x taps_length
+    polyphase_lowpass_t filter;
     float* sum_history;
     float* diff_history;
     int history_size;       //how many samples we have in the two buffers above
-    int history_capacity;
     double next_output_pos; //position of the next output sample in the history buffers
     float last_left, last_right; //state of de-emphasis
     int output_size;        //number of stereo sample pairs written by the last call

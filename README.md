@@ -112,7 +112,6 @@ The first parameter is the frequency in MHz, and the second optional parameter i
     rtl_sdr -s 2400000 -f 89300000 -g 20 - | csdr convert_u8_f | csdr shift_addition_cc -0.085 | csdr fir_decimate_cc 10 0.05 HAMMING | csdr fmdemod_atan_cf | csdr wfm_stereo_demod_ff 240000 5 50e-6 | csdr convert_f_s16 | mplayer -cache 1024 -quiet -rawaudio samplesize=2:channels=2:rate=48000 -demuxer rawaudio -
 
 - `wfm_stereo_demod_ff` replaces both `fractional_decimator_ff` and `deemphasis_wfm_ff` of the mono receiver.
-- We need to use `fmdemod_atan_cf` here, because `fmdemod_quadri_cf` is not linear at the deviation of broadcast FM, and that would distort the stereo subcarrier.
 - The output has two channels, so the audio player has to be set to `channels=2`.
 
 ### Demodulate NFM
@@ -469,7 +468,9 @@ Syntax:
 
     csdr fmdemod_quadri_cf
 
-It is an FM demodulator that is based on the quadri-correlator method, and it can be effectively auto-vectorized, so it should be faster.
+It is an FM demodulator that calculates the phase difference of consecutive samples from their product. The output is linear over the whole range: it is between -1 and 1, where 1 corresponds to a deviation of half the sample rate.
+
+(Earlier versions omitted the arc tangent from the calculation, and that caused heavy distortion if the deviation was not much lower than the sample rate.)
 
 ----
 
@@ -479,7 +480,7 @@ Syntax:
 
     csdr fmdemod_quadri_novect_cf
 
-It has more easily understandable code than the previous one, but can't be auto-vectorized.
+It is now the same as the previous one.
 
 ----
 
@@ -505,7 +506,7 @@ Syntax:
 
 It decodes the stereo signal of FM broadcast stations. It also does resampling and de-emphasis.
 
-- The input is the real signal at the output of the FM demodulator, at `sample_rate` samples per second (at least 110000). It has to contain the whole stereo multiplex signal (up to 53 kHz), so do not filter or decimate it after demodulation. Use `fmdemod_atan_cf` as the demodulator, as `fmdemod_quadri_cf` is not linear enough.
+- The input is the real signal at the output of the FM demodulator, at `sample_rate` samples per second (at least 110000). It has to contain the whole stereo multiplex signal (up to 53 kHz), so do not filter or decimate it after demodulation.
 - The output is interleaved stereo (left, right, left, right...), at `sample_rate / decimation` sample pairs per second. `decimation` can also be a fraction, e.g. use `5.442177` to get 44100 from 240000.
 - `tau` is the time constant for de-emphasis, see <a href="#deemphasis_wfm_ff">deemphasis_wfm_ff</a>. De-emphasis is turned off if it is `0`.
 
@@ -632,9 +633,9 @@ Syntax:
 
 It can decimate by a floating point ratio.
 
-It uses Lagrance interpolation, where `num_poly_points` (12 by default) input samples are taken into consideration while calculating one output sample. 
+If only the `decimation_rate` is given, it uses a polyphase FIR filter, which does the anti-aliasing filtering and the interpolation in a single step. It keeps 85% of the bandwidth of the output signal. This is the recommended way to use it.
 
-It can filter the signal with an anti-aliasing FIR filter before applying the Lagrange interpolation. This filter is inactive by default, but can be activated by:
+If `num_poly_points` is also given, it uses Lagrange interpolation, where `num_poly_points` input samples are taken into consideration while calculating one output sample. In this mode, it can filter the signal with an anti-aliasing FIR filter before applying the Lagrange interpolation. This filter is inactive by default, but can be activated by:
 
 * passing only the `transition_bw`, or both the `transition_bw` and the `window` parameters of the filter,
 * using the `--prefilter` switch after `num_poly_points` to switch this filter on with the default parameters.
@@ -647,9 +648,9 @@ Syntax:
 
     csdr old_fractional_decimator_ff <decimation_rate> [transition_bw [window]]
 
-This is the deprecated, old algorithm to decimate by a floating point ratio, superseded by `fractional_decimator_ff`. 
+This is deprecated, use `fractional_decimator_ff` instead. 
 
-(It uses linear interpolation, and its filter cuts at 59% of the passband.)
+If only the `decimation_rate` is given, it does the same as `fractional_decimator_ff`. If `transition_bw` is also given, it uses the old algorithm with linear interpolation, and a filter that cuts at 59% of the passband. This results in a very low SNR at higher audio frequencies.
 
 ----
 
@@ -676,10 +677,10 @@ It is an automatic gain control function.
 - `hang_time` is the number of samples to wait before starting to increase the gain after a peak.
 - `reference` is the reference level for the AGC. It tries to keep the amplitude of the output signal close to that.
 - `attack_rate` is the rate of decreasing the signal level if it gets higher than it used to be before.
-- `decay_rate` is the rate of increasing the signal level if it gets lower than it used to be before.
+- `decay_rate` is the rate of increasing the signal level if it gets lower than it used to be before. The gain increases by a factor of `1+decay_rate+(1-filter_alpha)` per sample.
 - AGC won't increase the gain over `max_gain`.
 - `attack_wait` is the number of sampels to wait before starting to decrease the gain, because sometimes very short peaks happen, and we don't want them to spoil the reception by substantially decreasing the gain of the AGC.
-- `filter_alpha` is the parameter of the loop filter.
+- `filter_alpha`: see `decay_rate` (it is `0.999` by default).
 
 Its default parameters work best for an audio signal sampled at 48000 Hz.
 

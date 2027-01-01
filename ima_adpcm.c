@@ -151,13 +151,83 @@ static inline unsigned char ImaAdpcmEncode(short sample, ima_adpcm_state_t* stat
    return deltaCode;
 }
 
+/*
+  Choosing the closest value for each sample one by one is not optimal, because every code also sets the step size
+  for the next sample. So we keep the best few candidates for the encoder state (beam search), and choose the sequence that has
+  the lowest error in total. The format is the same, any IMA ADPCM decoder can be used.
+*/
+
+#define IMA_BEAM_WIDTH 8
+#define IMA_BEAM_BLOCK 256 //number of samples to be encoded at once
+
+typedef struct ima_candidate_s
+{
+	ima_adpcm_state_t state;
+	float error;
+	short parent;
+	unsigned char code;
+} ima_candidate_t;
+
+static ima_adpcm_state_t ima_encode_block(const short* input, unsigned char* codes, int length, ima_adpcm_state_t state)
+{
+	ima_candidate_t beam[IMA_BEAM_BLOCK+1][IMA_BEAM_WIDTH];
+	int beam_size=1;
+	beam[0][0].state=state;
+	beam[0][0].error=0;
+	for(int i=0;i<length;i++)
+	{
+		ima_candidate_t* next=beam[i+1]; //sorted by error
+		int next_size=0;
+		for(int b=0;b<beam_size;b++)
+		{
+			ima_adpcm_state_t greedy_state=beam[i][b].state;
+			int greedy=ImaAdpcmEncode(input[i], &greedy_state);
+			//Try the code that the simple encoder would choose, its neighbours, and the smallest one with the opposite sign.
+			for(int delta=-2;delta<=2;delta++)
+			{
+				int magnitude=(greedy&7)+delta;
+				int code;
+				if(magnitude>7) continue;
+				if(magnitude<0) code=(greedy&8)^8;
+				else code=(greedy&8)|magnitude;
+				if(magnitude<-1) continue;
+				ima_candidate_t c;
+				c.state=beam[i][b].state;
+				float diff=(float)input[i]-ImaAdpcmDecode(code, &c.state);
+				c.error=beam[i][b].error+diff*diff;
+				c.parent=b;
+				c.code=code;
+				if(next_size==IMA_BEAM_WIDTH && c.error>=next[next_size-1].error) continue;
+				//if there is another candidate with the same state, we only need the better one
+				int same=-1;
+				for(int j=0;j<next_size;j++)
+					if(next[j].state.index==c.state.index && next[j].state.previousValue==c.state.previousValue) { same=j; break; }
+				if(same!=-1 && next[same].error<=c.error) continue;
+				int j=(same!=-1) ? same : ((next_size<IMA_BEAM_WIDTH) ? next_size++ : next_size-1);
+				for(;j>0 && next[j-1].error>c.error;j--) next[j]=next[j-1];
+				next[j]=c;
+			}
+		}
+		beam_size=next_size;
+	}
+	state=beam[length][0].state;
+	for(int i=length, b=0;i>0;i--)
+	{
+		codes[i-1]=beam[i][b].code;
+		b=beam[i][b].parent;
+	}
+	return state;
+}
+
 ima_adpcm_state_t encode_ima_adpcm_i16_u8(short* input, unsigned char* output, int input_length, ima_adpcm_state_t state)
 {
-	int k=0;
-	for(int i=0;i<input_length/2;i++) 
+	unsigned char codes[IMA_BEAM_BLOCK];
+	input_length&=~1;
+	for(int i=0;i<input_length;i+=IMA_BEAM_BLOCK)
 	{
-		output[k]=ImaAdpcmEncode(input[2*i],&state);
-		output[k++]|=ImaAdpcmEncode(input[2*i+1],&state)<<4;
+		int length=(input_length-i<IMA_BEAM_BLOCK) ? input_length-i : IMA_BEAM_BLOCK;
+		state=ima_encode_block(input+i, codes, length, state);
+		for(int j=0;j<length/2;j++) output[i/2+j]=codes[2*j]|(codes[2*j+1]<<4);
 	}
 	return state;
 }

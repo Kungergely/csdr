@@ -1123,7 +1123,7 @@ int main(int argc, char *argv[])
         sendbufsize(2*the_bufsize/decimation);
         wfm_stereo_t state;
         if(wfm_stereo_demod_ff_init(&state, sample_rate, decimation, tau, the_bufsize)) { errhead(); fprintf(stderr,"initialization failed\n"); return -2; }
-        errhead(); fprintf(stderr,"output sample rate = %g, taps_length = %d\n", sample_rate/decimation, state.taps_length);
+        errhead(); fprintf(stderr,"output sample rate = %g, taps_length = %d\n", sample_rate/decimation, state.filter.taps_length);
         float* stereo_buffer = (float*)malloc(sizeof(float)*2*((int)(the_bufsize/decimation)+2));
         int was_stereo = 0;
         for(;;)
@@ -1572,6 +1572,28 @@ int main(int argc, char *argv[])
         }
     }
 
+
+    if(argc==3 && (!strcmp(argv[1],"fractional_decimator_ff") || !strcmp(argv[1],"old_fractional_decimator_ff"))) //<rate>
+    {
+        //The interpolation methods below are only used if any of their parameters are given.
+        double rate = 0;
+        sscanf(argv[2],"%lg",&rate);
+        if(!(rate>=1)) return badsyntax("rate should be >= 1");
+        if(!initialize_buffers()) return -2;
+        sendbufsize(the_bufsize / rate);
+        if(rate==1) clone_(the_bufsize); //copy input to output in this special case (and stick in this function).
+        resampling_decimator_ff_t d;
+        if(resampling_decimator_ff_init(&d, rate, the_bufsize)) { errhead(); fprintf(stderr,"initialization failed\n"); return -2; }
+        errhead(); fprintf(stderr,"taps_length = %d\n", d.filter.taps_length);
+        for(;;)
+        {
+            int samples_read = FREAD_R;
+            resampling_decimator_ff(input_buffer, output_buffer, samples_read, &d);
+            fwrite(output_buffer, sizeof(float), d.output_size, stdout);
+            TRY_YIELD;
+            if(samples_read<the_bufsize) return 0;
+        }
+    }
 
     if(!strcmp(argv[1],"fractional_decimator_ff"))
     {

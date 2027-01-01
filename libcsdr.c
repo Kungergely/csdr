@@ -1018,56 +1018,26 @@ float fmdemod_atan_cf(complexf* input, float *output, int input_size, float last
     return last_phase;
 }
 
-#define fmdemod_quadri_K 0.340447550238101026565118445432744920253753662109375
-//this constant ensures proper scaling for qa_fmemod testcases for SNR calculation and more.
+static inline float fmdemod_phase_difference(float inow, float qnow, float ilast, float qlast)
+{
+    //This is the argument of the current sample multiplied by the conjugate of the last one. Omitting the arc tangent would only
+    //be acceptable for very low deviations: what we get then is the sine of the phase difference, which is heavily distorted.
+    return atan2f(qnow*ilast-inow*qlast, inow*ilast+qnow*qlast)*(float)(1/M_PI);
+}
 
 complexf fmdemod_quadri_novect_cf(complexf* input, float* output, int input_size, complexf last_sample)
 {
-    output[0]=fmdemod_quadri_K*(iof(input,0)*(qof(input,0)-last_sample.q)-qof(input,0)*(iof(input,0)-last_sample.i))/(iof(input,0)*iof(input,0)+qof(input,0)*qof(input,0));
+    output[0]=fmdemod_phase_difference(iof(input,0), qof(input,0), last_sample.i, last_sample.q);
     for (int i=1; i<input_size; i++) //@fmdemod_quadri_novect_cf
-    {
-        float qnow=qof(input,i);
-        float qlast=qof(input,i-1);
-        float inow=iof(input,i);
-        float ilast=iof(input,i-1);
-        output[i]=fmdemod_quadri_K*(inow*(qnow-qlast)-qnow*(inow-ilast))/(inow*inow+qnow*qnow);
-        //TODO: expression can be simplified as: (qnow*ilast-inow*qlast)/(inow*inow+qnow*qnow)
-    }
+        output[i]=fmdemod_phase_difference(iof(input,i), qof(input,i), iof(input,i-1), qof(input,i-1));
     return input[input_size-1];
 }
 
 
 complexf fmdemod_quadri_cf(complexf* input, float* output, int input_size, float *temp, complexf last_sample)
 {
-    float* temp_dq=temp;
-    float* temp_di=temp+input_size;
-
-    temp_dq[0]=qof(input,0)-last_sample.q;
-    for (int i=1; i<input_size; i++) //@fmdemod_quadri_cf: dq
-    {
-        temp_dq[i]=qof(input,i)-qof(input,i-1);
-    }
-
-    temp_di[0]=iof(input,0)-last_sample.i;
-    for (int i=1; i<input_size; i++) //@fmdemod_quadri_cf: di
-    {
-        temp_di[i]=iof(input,i)-iof(input,i-1);
-    }
-
-    for (int i=0; i<input_size; i++) //@fmdemod_quadri_cf: output numerator
-    {
-        output[i]=(iof(input,i)*temp_dq[i]-qof(input,i)*temp_di[i]);
-    }
-    for (int i=0; i<input_size; i++) //@fmdemod_quadri_cf: output denomiator
-    {
-        temp[i]=iof(input,i)*iof(input,i)+qof(input,i)*qof(input,i);
-    }
-    for (int i=0; i<input_size; i++) //@fmdemod_quadri_cf: output division
-    {
-        output[i]=(temp[i])?fmdemod_quadri_K*output[i]/temp[i]:0;
-    }
-
-    return input[input_size-1];
+    //temp is not used anymore, it is only there for compatibility
+    return fmdemod_quadri_novect_cf(input, output, input_size, last_sample);
 }
 
 inline int is_nan(float f)
@@ -1097,6 +1067,92 @@ float deemphasis_wfm_ff (float* input, float* output, int input_size, float tau,
 }
 
 /*
+  Resampling to a lower rate, by any (also fractional) ratio
+
+  We take a windowed sinc low-pass filter, and calculate its taps for several subsample positions (phases). To get an output
+  sample which falls between two input samples, we interpolate linearly between the taps of the two closest phases.
+  Filtering and interpolation is thus a single step, without aliasing and the distortion of simple interpolation methods.
+*/
+
+#define POLYPHASE_PHASES 256
+
+int polyphase_lowpass_init(polyphase_lowpass_t* f, double pass, double stop)
+{
+    //pass and stop: edges of the transition band, relative to the input sample rate. Returns 0 on success.
+    double cutoff = (pass+stop)/2;
+    f->taps_length = 5.5/(stop-pass); //for Blackman window
+    f->taps = (float*)malloc(sizeof(float)*f->taps_length*(POLYPHASE_PHASES+1));
+    if(!f->taps) return -1;
+    for(int p=0;p<=POLYPHASE_PHASES;p++)
+    {
+        float* taps = f->taps+p*f->taps_length;
+        double center = (f->taps_length-1)/2.0 + p/(double)POLYPHASE_PHASES;
+        double sum = 0;
+        for(int i=0;i<f->taps_length;i++)
+        {
+            double t = i-center;
+            double w = t/((f->taps_length+1)/2.0); //-1...1
+            double tap = (fabs(w)>=1) ? 0 : ((fabs(t)<1e-9) ? 2*cutoff : sin(2*M_PI*cutoff*t)/(M_PI*t)) *
+                (0.42+0.5*cos(M_PI*w)+0.08*cos(2*M_PI*w));
+            taps[i] = tap;
+            sum += tap;
+        }
+        for(int i=0;i<f->taps_length;i++) taps[i] /= sum;
+    }
+    return 0;
+}
+
+float polyphase_lowpass_ff(polyphase_lowpass_t* f, float* input, double where)
+{
+    //where: 0...1, position between two input samples. It reads taps_length samples from the input.
+    double phase = where*POLYPHASE_PHASES;
+    int phase_index = (int)phase;
+    float w1 = phase-phase_index;
+    float w0 = 1-w1;
+    float* taps0 = f->taps+phase_index*f->taps_length;
+    float* taps1 = taps0+f->taps_length;
+    float acc = 0;
+    for(int i=0;i<f->taps_length;i++) acc += (w0*taps0[i]+w1*taps1[i])*input[i]; //@polyphase_lowpass_ff
+    return acc;
+}
+
+int resampling_decimator_ff_init(resampling_decimator_ff_t* d, double rate, int max_input_size)
+{
+    //Returns 0 on success.
+    memset(d, 0, sizeof(resampling_decimator_ff_t));
+    if(rate<1) return -1;
+    d->rate = rate;
+    double stop = 0.5/rate; //Nyquist frequency of the output
+    if(polyphase_lowpass_init(&d->filter, stop*0.85, stop)) return -1;
+    d->history = (float*)calloc(d->filter.taps_length+max_input_size+(int)rate+2, sizeof(float));
+    if(!d->history) return -1;
+    d->history_size = d->filter.taps_length-1; //the first output sample belongs to the first input sample
+    return 0;
+}
+
+void resampling_decimator_ff(float* input, float* output, int input_size, resampling_decimator_ff_t* d)
+{
+    //It consumes all the input. There can be up to input_size/rate+1 output samples, see d->output_size.
+    memcpy(d->history+d->history_size, input, sizeof(float)*input_size);
+    d->history_size += input_size;
+    int oi = 0;
+    for(;;)
+    {
+        int pos = (int)d->next_output_pos;
+        if(pos+d->filter.taps_length > d->history_size) break;
+        output[oi++] = polyphase_lowpass_ff(&d->filter, d->history+pos, d->next_output_pos-pos);
+        d->next_output_pos += d->rate;
+    }
+    d->output_size = oi;
+    //Drop what we do not need anymore (if the rate is high, the next position can be past the end of the history)
+    int consumed = (int)d->next_output_pos;
+    if(consumed > d->history_size) consumed = d->history_size;
+    memmove(d->history, d->history+consumed, sizeof(float)*(d->history_size-consumed));
+    d->history_size -= consumed;
+    d->next_output_pos -= consumed;
+}
+
+/*
   WFM stereo decoder
 
   The input is the FM multiplex signal: (L+R)/2 at 0-15 kHz, a pilot tone at 19 kHz, and (L-R)/2 DSB-SC modulated on 38 kHz.
@@ -1109,7 +1165,6 @@ float deemphasis_wfm_ff (float* input, float* output, int input_size, float tau,
      As the pilot is surrounded by an empty guard band, we can estimate the noise there.
 */
 
-#define WFM_STEREO_PHASES 64 //number of subsample positions for which taps are calculated, we interpolate linearly between them
 #define WFM_STEREO_PILOT 19000.0
 #define WFM_STEREO_PILOT_LPF 300.0 //Hz
 #define WFM_STEREO_LOOP_OMEGA (2*M_PI*12) //natural frequency of the PLL, in rad/s
@@ -1140,30 +1195,12 @@ int wfm_stereo_demod_ff_init(wfm_stereo_t* s, float sample_rate, float decimatio
     double pass = 15000;
     double output_nyquist = sample_rate/decimation/2;
     if(stop>output_nyquist) { stop = output_nyquist; pass = stop*0.8; }
-    double cutoff = (pass+stop)/2/sample_rate;
-    s->taps_length = 5.5*sample_rate/(stop-pass); //for Blackman window
-    s->taps = (float*)malloc(sizeof(float)*s->taps_length*(WFM_STEREO_PHASES+1));
-    s->history_capacity = s->taps_length+max_input_size+(int)decimation+2;
-    s->sum_history = (float*)calloc(s->history_capacity, sizeof(float));
-    s->diff_history = (float*)calloc(s->history_capacity, sizeof(float));
-    if(!s->taps || !s->sum_history || !s->diff_history) return -1;
-    for(int p=0;p<=WFM_STEREO_PHASES;p++)
-    {
-        float* taps = s->taps+p*s->taps_length;
-        double center = (s->taps_length-1)/2.0 + p/(double)WFM_STEREO_PHASES;
-        double sum = 0;
-        for(int i=0;i<s->taps_length;i++)
-        {
-            double t = i-center;
-            double w = t/((s->taps_length+1)/2.0); //-1...1
-            double tap = (fabs(w)>=1) ? 0 :
-                ((fabs(t)<1e-9) ? 2*cutoff : sin(2*M_PI*cutoff*t)/(M_PI*t)) * firdes_wkernel_blackman(w);
-            taps[i] = tap;
-            sum += tap;
-        }
-        for(int i=0;i<s->taps_length;i++) taps[i] /= sum;
-    }
-    s->history_size = s->taps_length-1; //the first output sample belongs to the first input sample
+    if(polyphase_lowpass_init(&s->filter, pass/sample_rate, stop/sample_rate)) return -1;
+    int history_capacity = s->filter.taps_length+max_input_size+(int)decimation+2;
+    s->sum_history = (float*)calloc(history_capacity, sizeof(float));
+    s->diff_history = (float*)calloc(history_capacity, sizeof(float));
+    if(!s->sum_history || !s->diff_history) return -1;
+    s->history_size = s->filter.taps_length-1; //the first output sample belongs to the first input sample
     return 0;
 }
 
@@ -1239,22 +1276,9 @@ void wfm_stereo_demod_ff(float* input, float* output, int input_size, wfm_stereo
     for(;;)
     {
         int pos = (int)s->next_output_pos;
-        if(pos+s->taps_length > s->history_size) break;
-        double phase = (s->next_output_pos-pos)*WFM_STEREO_PHASES;
-        int phase_index = (int)phase;
-        float w1 = phase-phase_index;
-        float w0 = 1-w1;
-        float* taps0 = s->taps+phase_index*s->taps_length;
-        float* taps1 = taps0+s->taps_length;
-        float* sum_in = s->sum_history+pos;
-        float* diff_in = s->diff_history+pos;
-        float sum = 0, diff = 0;
-        for(int i=0;i<s->taps_length;i++) //@wfm_stereo_demod_ff
-        {
-            float tap = w0*taps0[i]+w1*taps1[i];
-            sum += tap*sum_in[i];
-            diff += tap*diff_in[i];
-        }
+        if(pos+s->filter.taps_length > s->history_size) break;
+        float sum = polyphase_lowpass_ff(&s->filter, s->sum_history+pos, s->next_output_pos-pos);
+        float diff = polyphase_lowpass_ff(&s->filter, s->diff_history+pos, s->next_output_pos-pos);
         s->stereo_gain += gain_alpha*(target_gain-s->stereo_gain);
         diff *= s->stereo_gain;
         s->last_left += deemphasis_alpha*(sum+diff-s->last_left);
@@ -2568,12 +2592,13 @@ void convert_f_s8(float* input, signed char* output, int input_size)
 
 void convert_f_s16(float* input, short* output, int input_size)
 {
-    /*for(int i=0;i<input_size;i++)
+    for(int i=0;i<input_size;i++) //@convert_f_s16
     {
-        if(input[i]>1.0) input[i]=1.0;
-        if(input[i]<-1.0) input[i]=-1.0;
-    }*/
-    for(int i=0;i<input_size;i++) output[i]=input[i]*SHRT_MAX; //@convert_f_s16
+        float x=input[i]*SHRT_MAX;
+        x=(x>SHRT_MAX)?SHRT_MAX:x; //values out of range would wrap around
+        x=(x<-SHRT_MAX)?-SHRT_MAX:x;
+        output[i]=(short)(x+((x<0)?-0.5f:0.5f)); //round to nearest
+    }
 }
 
 void convert_i16_f(short* input, float* output, int input_size) { convert_s16_f(input, output, input_size); }
