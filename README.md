@@ -107,6 +107,14 @@ Sample rates look like this:
 
 The first parameter is the frequency in MHz, and the second optional parameter is the RTL-SDR tuner gain in dB.
 
+### Demodulate WFM stereo
+
+    rtl_sdr -s 2400000 -f 89300000 -g 20 - | csdr convert_u8_f | csdr shift_addition_cc -0.085 | csdr fir_decimate_cc 10 0.05 HAMMING | csdr fmdemod_atan_cf | csdr wfm_stereo_demod_ff 240000 5 50e-6 | csdr convert_f_s16 | mplayer -cache 1024 -quiet -rawaudio samplesize=2:channels=2:rate=48000 -demuxer rawaudio -
+
+- `wfm_stereo_demod_ff` replaces both `fractional_decimator_ff` and `deemphasis_wfm_ff` of the mono receiver.
+- We need to use `fmdemod_atan_cf` here, because `fmdemod_quadri_cf` is not linear at the deviation of broadcast FM, and that would distort the stereo subcarrier.
+- The output has two channels, so the audio player has to be set to `channels=2`.
+
 ### Demodulate NFM
 
     rtl_sdr -s 2400000 -f 145000000 -g 20 - | csdr convert_u8_f | csdr shift_addition_cc `python -c "print float(145000000-145350000)/2400000"` | csdr fir_decimate_cc 50 0.005 HAMMING | csdr fmdemod_quadri_cf | csdr limit_ff | csdr deemphasis_nfm_ff 48000 | csdr fastagc_ff | csdr convert_f_s16 | mplayer -cache 1024 -quiet -rawaudio samplesize=2:channels=1:rate=48000 -demuxer rawaudio -
@@ -486,6 +494,22 @@ It does de-emphasis with the given RC time constant `tau`.
 Different parts of the world use different pre-emphasis filters for FM broadcasting.
 
 In Europe, `tau` should be chosen as `50e-6`, and in the USA, `tau` should be `75e-6`.
+
+----
+
+### [wfm_stereo_demod_ff](#wfm_stereo_demod_ff)
+
+Syntax: 
+
+    csdr wfm_stereo_demod_ff <sample_rate> <decimation> <tau>
+
+It decodes the stereo signal of FM broadcast stations. It also does resampling and de-emphasis.
+
+- The input is the real signal at the output of the FM demodulator, at `sample_rate` samples per second (at least 110000). It has to contain the whole stereo multiplex signal (up to 53 kHz), so do not filter or decimate it after demodulation. Use `fmdemod_atan_cf` as the demodulator, as `fmdemod_quadri_cf` is not linear enough.
+- The output is interleaved stereo (left, right, left, right...), at `sample_rate / decimation` sample pairs per second. `decimation` can also be a fraction, e.g. use `5.442177` to get 44100 from 240000.
+- `tau` is the time constant for de-emphasis, see <a href="#deemphasis_wfm_ff">deemphasis_wfm_ff</a>. De-emphasis is turned off if it is `0`.
+
+It locks to the 19 kHz pilot tone with a PLL. If there is no pilot (the station is mono), both channels contain the same mono signal. If the reception is poor, it gradually blends the channels together to reduce noise. Changes between mono and stereo are printed on `stderr`.
 
 ----
 

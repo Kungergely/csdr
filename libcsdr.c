@@ -1096,6 +1096,185 @@ float deemphasis_wfm_ff (float* input, float* output, int input_size, float tau,
     return output[input_size-1];
 }
 
+/*
+  WFM stereo decoder
+
+  The input is the FM multiplex signal: (L+R)/2 at 0-15 kHz, a pilot tone at 19 kHz, and (L-R)/2 DSB-SC modulated on 38 kHz.
+   - A PLL locks to the pilot, and we get the 38 kHz subcarrier by doubling its phase.
+   - Multiplying the input by the subcarrier moves the (L-R)/2 signal to baseband.
+   - The sum and the difference signals go through the same linear phase FIR filter, so they remain aligned. This filter removes
+     the pilot and everything above, and it is evaluated only at the output sample instants (which can also fall between
+     two input samples), so it does the resampling as well.
+   - There is much more noise on the difference signal than on the sum, so it is faded out gradually if the reception is poor.
+     As the pilot is surrounded by an empty guard band, we can estimate the noise there.
+*/
+
+#define WFM_STEREO_PHASES 64 //number of subsample positions for which taps are calculated, we interpolate linearly between them
+#define WFM_STEREO_PILOT 19000.0
+#define WFM_STEREO_PILOT_LPF 300.0 //Hz
+#define WFM_STEREO_LOOP_OMEGA (2*M_PI*12) //natural frequency of the PLL, in rad/s
+#define WFM_STEREO_STAT_TIME 0.1 //averaging time for the pilot statistics, in seconds
+#define WFM_STEREO_SNR_MONO 15.0 //pilot SNR in dB, at and below which the output is mono...
+#define WFM_STEREO_SNR_FULL 30.0 //...and above which there is full stereo separation
+#define WFM_STEREO_MIN_PILOT_DEVIATION 2000.0 //Hz (should be 6-7.5 kHz)
+
+int wfm_stereo_demod_ff_init(wfm_stereo_t* s, float sample_rate, float decimation, float tau, int max_input_size)
+{
+    //returns 0 on success
+    memset(s, 0, sizeof(wfm_stereo_t));
+    //Below 110 kHz, the mixing products of the upper edge of the stereo subband (53 kHz) would alias into the audio.
+    if(sample_rate<110000 || decimation<1 || tau<0) return -1;
+    s->sample_rate = sample_rate;
+    s->decimation = decimation;
+    s->tau = tau;
+
+    s->dphase = s->dphase_center = 2*M_PI*WFM_STEREO_PILOT/sample_rate;
+    s->dphase_max_offset = 2*M_PI*20/sample_rate; //+-20 Hz, more than 1000 ppm
+    s->pll_alpha = 2*0.707*WFM_STEREO_LOOP_OMEGA/sample_rate;
+    s->pll_beta = (WFM_STEREO_LOOP_OMEGA/sample_rate)*(WFM_STEREO_LOOP_OMEGA/sample_rate);
+    s->pilot_lpf_alpha = 1-exp(-2*M_PI*WFM_STEREO_PILOT_LPF/sample_rate);
+    s->stat_alpha = 1-exp(-1/(WFM_STEREO_STAT_TIME*sample_rate));
+
+    //Filter: pass 15 kHz, stop the pilot, but also avoid aliasing if the output sample rate is low
+    double stop = 18900;
+    double pass = 15000;
+    double output_nyquist = sample_rate/decimation/2;
+    if(stop>output_nyquist) { stop = output_nyquist; pass = stop*0.8; }
+    double cutoff = (pass+stop)/2/sample_rate;
+    s->taps_length = 5.5*sample_rate/(stop-pass); //for Blackman window
+    s->taps = (float*)malloc(sizeof(float)*s->taps_length*(WFM_STEREO_PHASES+1));
+    s->history_capacity = s->taps_length+max_input_size+(int)decimation+2;
+    s->sum_history = (float*)calloc(s->history_capacity, sizeof(float));
+    s->diff_history = (float*)calloc(s->history_capacity, sizeof(float));
+    if(!s->taps || !s->sum_history || !s->diff_history) return -1;
+    for(int p=0;p<=WFM_STEREO_PHASES;p++)
+    {
+        float* taps = s->taps+p*s->taps_length;
+        double center = (s->taps_length-1)/2.0 + p/(double)WFM_STEREO_PHASES;
+        double sum = 0;
+        for(int i=0;i<s->taps_length;i++)
+        {
+            double t = i-center;
+            double w = t/((s->taps_length+1)/2.0); //-1...1
+            double tap = (fabs(w)>=1) ? 0 :
+                ((fabs(t)<1e-9) ? 2*cutoff : sin(2*M_PI*cutoff*t)/(M_PI*t)) * firdes_wkernel_blackman(w);
+            taps[i] = tap;
+            sum += tap;
+        }
+        for(int i=0;i<s->taps_length;i++) taps[i] /= sum;
+    }
+    s->history_size = s->taps_length-1; //the first output sample belongs to the first input sample
+    return 0;
+}
+
+static void wfm_stereo_process_pilot(float* input, int input_size, wfm_stereo_t* s)
+{
+    //The demodulator averages the frequency over one sample period, which attenuates the subcarrier. We compensate this.
+    double x = M_PI*2*WFM_STEREO_PILOT/s->sample_rate;
+    float subcarrier_gain = 2*x/sin(x);
+    float* sum = s->sum_history+s->history_size;
+    float* diff = s->diff_history+s->history_size;
+    for(int i=0;i<input_size;i++)
+    {
+        float in = input[i];
+        if(is_nan(in)) in = 0; //otherwise it would remain in the state variables forever
+        float ps = sin(s->phase);
+        float pc = cos(s->phase);
+        sum[i] = in;
+        diff[i] = in*subcarrier_gain*2*ps*pc; //2*sin(x)*cos(x) = sin(2*x)
+
+        //The audio starts only 4 kHz away from the pilot, and it can be 20 dB stronger, hence the 3rd order filter.
+        float pi = 2*in*ps;
+        float pq = 2*in*pc;
+        for(int j=0;j<3;j++)
+        {
+            pi = s->pilot_i[j] += s->pilot_lpf_alpha*(pi-s->pilot_i[j]);
+            pq = s->pilot_q[j] += s->pilot_lpf_alpha*(pq-s->pilot_q[j]);
+        }
+        s->mean_i += s->stat_alpha*(pi-s->mean_i);
+        s->mean_power += s->stat_alpha*(pi*pi+pq*pq-s->mean_power);
+
+        float error = (pi==0 && pq==0) ? 0 : atan2(pq, pi);
+        s->dphase += s->pll_beta*error;
+        if(s->dphase > s->dphase_center+s->dphase_max_offset) s->dphase = s->dphase_center+s->dphase_max_offset;
+        if(s->dphase < s->dphase_center-s->dphase_max_offset) s->dphase = s->dphase_center-s->dphase_max_offset;
+        s->phase += s->dphase+s->pll_alpha*error;
+        if(s->phase>2*M_PI) s->phase -= 2*M_PI;
+    }
+    s->history_size += input_size;
+}
+
+static void wfm_stereo_decide(wfm_stereo_t* s, float* target_gain)
+{
+    float signal = (s->mean_i>0) ? s->mean_i*s->mean_i : 0;
+    float noise = s->mean_power-signal;
+    if(noise<signal*1e-6f) noise = signal*1e-6f; //limit at 60 dB
+    s->pilot_level = (s->mean_i>0) ? s->mean_i : 0;
+    s->pilot_snr_db = (signal>0) ? 10*log10(signal/noise) : -100;
+    //the input is 1 at a deviation of sample_rate/2
+    int level_ok = s->pilot_level*s->sample_rate/2 > WFM_STEREO_MIN_PILOT_DEVIATION*((s->is_stereo)?0.7:1);
+    s->is_stereo = level_ok && s->pilot_snr_db > WFM_STEREO_SNR_MONO-((s->is_stereo)?2:0);
+    *target_gain = 0;
+    if(s->is_stereo)
+    {
+        *target_gain = (s->pilot_snr_db-WFM_STEREO_SNR_MONO)/(WFM_STEREO_SNR_FULL-WFM_STEREO_SNR_MONO);
+        if(*target_gain<0) *target_gain = 0;
+        if(*target_gain>1) *target_gain = 1;
+    }
+}
+
+void wfm_stereo_demod_ff(float* input, float* output, int input_size, wfm_stereo_t* s)
+{
+    //The output is interleaved (left, right), there can be up to input_size/decimation+1 pairs, see s->output_size.
+    wfm_stereo_process_pilot(input, input_size, s);
+
+    float target_gain;
+    wfm_stereo_decide(s, &target_gain);
+    float gain_alpha = 1-exp(-s->decimation/(0.05*s->sample_rate)); //fade in 50 ms to avoid clicks
+
+    double output_rate = s->sample_rate/s->decimation;
+    float deemphasis_alpha = (s->tau>0) ? (1/output_rate)/(s->tau+1/output_rate) : 1; //see deemphasis_wfm_ff
+
+    int oi = 0;
+    for(;;)
+    {
+        int pos = (int)s->next_output_pos;
+        if(pos+s->taps_length > s->history_size) break;
+        double phase = (s->next_output_pos-pos)*WFM_STEREO_PHASES;
+        int phase_index = (int)phase;
+        float w1 = phase-phase_index;
+        float w0 = 1-w1;
+        float* taps0 = s->taps+phase_index*s->taps_length;
+        float* taps1 = taps0+s->taps_length;
+        float* sum_in = s->sum_history+pos;
+        float* diff_in = s->diff_history+pos;
+        float sum = 0, diff = 0;
+        for(int i=0;i<s->taps_length;i++) //@wfm_stereo_demod_ff
+        {
+            float tap = w0*taps0[i]+w1*taps1[i];
+            sum += tap*sum_in[i];
+            diff += tap*diff_in[i];
+        }
+        s->stereo_gain += gain_alpha*(target_gain-s->stereo_gain);
+        diff *= s->stereo_gain;
+        s->last_left += deemphasis_alpha*(sum+diff-s->last_left);
+        s->last_right += deemphasis_alpha*(sum-diff-s->last_right);
+        output[2*oi] = s->last_left;
+        output[2*oi+1] = s->last_right;
+        oi++;
+        s->next_output_pos += s->decimation;
+    }
+    s->output_size = oi;
+
+    //Drop what we do not need anymore (if the decimation is high, the next position can be past the end of the history)
+    int consumed = (int)s->next_output_pos;
+    if(consumed > s->history_size) consumed = s->history_size;
+    memmove(s->sum_history, s->sum_history+consumed, sizeof(float)*(s->history_size-consumed));
+    memmove(s->diff_history, s->diff_history+consumed, sizeof(float)*(s->history_size-consumed));
+    s->history_size -= consumed;
+    s->next_output_pos -= consumed;
+}
+
 #define DNFMFF_ADD_ARRAY(x) if(sample_rate==x) { taps=deemphasis_nfm_predefined_fir_##x; taps_length=sizeof(deemphasis_nfm_predefined_fir_##x)/sizeof(float); }
 
 int deemphasis_nfm_ff (float* input, float* output, int input_size, int sample_rate)

@@ -105,6 +105,40 @@ int fir_decimate_cc(complexf *input, complexf *output, int input_size, int decim
 int fir_interpolate_cc(complexf *input, complexf *output, int input_size, int interpolation, float *taps, int taps_length);
 int deemphasis_nfm_ff (float* input, float* output, int input_size, int sample_rate);
 float deemphasis_wfm_ff (float* input, float* output, int input_size, float tau, int sample_rate, float last_output);
+
+typedef struct wfm_stereo_s
+{
+    //parameters
+    double sample_rate;
+    double decimation;
+    float tau;
+    //pilot PLL
+    double phase;           //of the regenerated pilot, in radians
+    double dphase;          //radians per sample
+    double dphase_center, dphase_max_offset;
+    float pll_alpha, pll_beta;
+    float pilot_lpf_alpha;
+    float pilot_i[3], pilot_q[3];               //the input mixed down by the regenerated pilot, after each stage of a 3rd order low-pass filter
+    float stat_alpha, mean_i, mean_power;       //long term averages of the above, to estimate signal and noise
+    //mono / stereo decision
+    float pilot_level;      //amplitude of the pilot, relative to the input
+    float pilot_snr_db;
+    int is_stereo;          //pilot has been detected
+    float stereo_gain;      //0: mono ... 1: full stereo
+    //resampling low-pass filter, applied to both the sum and the difference signal
+    int taps_length;
+    float* taps;            //(WFM_STEREO_PHASES+1) x taps_length
+    float* sum_history;
+    float* diff_history;
+    int history_size;       //how many samples we have in the two buffers above
+    int history_capacity;
+    double next_output_pos; //position of the next output sample in the history buffers
+    float last_left, last_right; //state of de-emphasis
+    int output_size;        //number of stereo sample pairs written by the last call
+} wfm_stereo_t;
+
+int wfm_stereo_demod_ff_init(wfm_stereo_t* s, float sample_rate, float decimation, float tau, int max_input_size);
+void wfm_stereo_demod_ff(float* input, float* output, int input_size, wfm_stereo_t* s);
 float shift_math_cc(complexf *input, complexf* output, int input_size, float rate, float starting_phase);
 
 typedef struct dcblock_preserve_s

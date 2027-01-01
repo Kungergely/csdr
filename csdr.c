@@ -93,6 +93,7 @@ char usage[]=
 "    fmdemod_quadri_cf\n"
 "    fmdemod_quadri_novect_cf\n"
 "    deemphasis_wfm_ff <sample_rate> <tau>\n"
+"    wfm_stereo_demod_ff <sample_rate> <decimation> <tau>\n"
 "    deemphasis_nfm_ff <one_of_the_predefined_sample_rates>\n"
 "    amdemod_cf\n"
 "    amdemod_estimator_cf\n"
@@ -163,7 +164,7 @@ char usage[]=
 "    bfsk_demod_cf <spacing> <filter_length>\n"
 "    normalized_timing_variance_u32_f <samples_per_symbol> <initial_sample_offset> [--debug]\n"
 "    ?<search_the_function_list>\n"
-"    ??<jump_to_function_docs_on_github>\n"
+"    ?\?<jump_to_function_docs_on_github>\n"
 "    =<evaluate_python_expression>\n"
 "    shift_addfast_cc <rate>   #only if system supports NEON \n"
 "    shift_unroll_cc <rate>\n"
@@ -1102,6 +1103,42 @@ int main(int argc, char *argv[])
             last_output=deemphasis_wfm_ff(input_buffer, output_buffer, the_bufsize, tau, sample_rate, last_output);
             FWRITE_R;
             TRY_YIELD;
+        }
+    }
+
+    if(!strcmp(argv[1],"wfm_stereo_demod_ff")) //<sample_rate> <decimation> <tau>
+    {
+        if(argc<=4) return badsyntax("need required parameters (sample_rate, decimation, tau)");
+        float sample_rate = 0;
+        float decimation = 0;
+        float tau = -1;
+        sscanf(argv[2],"%g",&sample_rate);
+        sscanf(argv[3],"%g",&decimation);
+        sscanf(argv[4],"%g",&tau);
+        if(sample_rate<110000) return badsyntax("sample_rate should be at least 110000");
+        if(decimation<1) return badsyntax("decimation should be >= 1");
+        if(tau<0) return badsyntax("tau should be >= 0");
+
+        if(!initialize_buffers()) return -2;
+        sendbufsize(2*the_bufsize/decimation);
+        wfm_stereo_t state;
+        if(wfm_stereo_demod_ff_init(&state, sample_rate, decimation, tau, the_bufsize)) { errhead(); fprintf(stderr,"initialization failed\n"); return -2; }
+        errhead(); fprintf(stderr,"output sample rate = %g, taps_length = %d\n", sample_rate/decimation, state.taps_length);
+        float* stereo_buffer = (float*)malloc(sizeof(float)*2*((int)(the_bufsize/decimation)+2));
+        int was_stereo = 0;
+        for(;;)
+        {
+            int samples_read = FREAD_R;
+            wfm_stereo_demod_ff(input_buffer, stereo_buffer, samples_read, &state);
+            fwrite(stereo_buffer, sizeof(float)*2, state.output_size, stdout);
+            TRY_YIELD;
+            if(state.is_stereo!=was_stereo)
+            {
+                errhead(); fprintf(stderr,(state.is_stereo)?"stereo (pilot deviation = %.0f Hz)\n":"mono\n",
+                    state.pilot_level*sample_rate/2);
+                was_stereo = state.is_stereo;
+            }
+            if(samples_read<the_bufsize) return 0;
         }
     }
 
